@@ -30,6 +30,10 @@ const help = `InboxAgents · infraestrutura de e-mail na Cloudflare
   --hostname HOST    Subdomínio dedicado (padrão: inbox.ZONA)
   --name NOME        Prefixo dos recursos (padrão: inboxagents)
   --allow-email EMAIL  Única identidade autorizada pelo Access
+  --mail-domain DOM  Domínio raiz do Email Routing (padrão: --domain)
+  --mail-address ENDEREÇO  Caixa principal (padrão: inbox@DOMÍNIO_DE_EMAIL)
+  --catch-all        Enviar todo o domínio ao Worker (requer confirmação)
+  --no-email-routing Não configurar o Email Routing nesta instalação
   --offline          Simular instalação nova sem consultar a conta (plan)
   --dry-run          Equivale a plan em setup/deploy
   --yes              Autorizar a execução sem confirmação interativa
@@ -56,6 +60,11 @@ function parse() {
 				hostname: { type: "string" },
 				name: { type: "string", default: "inboxagents" },
 				"allow-email": { type: "string" },
+				"mail-domain": { type: "string" },
+				"mail-address": { type: "string" },
+				"catch-all": { type: "boolean" },
+				"email-routing": { type: "boolean" },
+				"no-email-routing": { type: "boolean" },
 			},
 		});
 	} catch {
@@ -115,6 +124,11 @@ function renderPlan(result: ReturnType<typeof plan>, mode: string) {
 		...result.actions.map((a) => `${a.action.padEnd(8)} ${a.resource.padEnd(8)} ${a.name}`),
 		`D1: ${result.migrations.join(", ") || "atualizado"}`,
 		`HTTPS: ${result.https}`,
+		...(result.email.enabled
+			? [
+					`E-mail: ${result.email.address} · roteamento ${result.email.routing} · DNS ${result.email.dns} · regra ${result.email.rule} · +detalhe ${result.email.subaddress}${result.email.catchAll ? " · catch-all ligado" : ""}`,
+				]
+			: ["E-mail: não configurado"]),
 		...(result.confirmDomain ? ["Confirmação do domínio pendente. Repita setup."] : []),
 		`Access: ${result.access}`,
 		freeNotice,
@@ -258,7 +272,18 @@ async function execute(cwd: string, command: string, o: Options) {
 	const email =
 		o["allow-email"] ?? (interactive ? await ask("E-mail do administrador para o Access:") : "");
 	const host = o.hostname ?? `inbox.${zone}`;
-	const t = target({ account, zoneId, zone, host, name: o.name, email });
+	const t = target({
+		account,
+		zoneId,
+		zone,
+		host,
+		name: o.name,
+		email,
+		mailDomain: o["mail-domain"],
+		mailAddress: o["mail-address"],
+		catchAll: Boolean(o["catch-all"]),
+		emailRouting: !o["no-email-routing"] && o["email-routing"] !== false,
+	});
 	await installation(cf, cwd, t, command, o, interactive);
 }
 
@@ -304,6 +329,9 @@ async function main() {
 		(o.offline && o.account)
 	) {
 		throw new Problem("USAGE", "Combinação de opções inválida. Consulte inboxagents --help.");
+	}
+	if (o["no-email-routing"] && o["email-routing"]) {
+		throw new Problem("USAGE", "Use --email-routing ou --no-email-routing, não ambos.");
 	}
 	if (o.yes && !(o.account && o.domain && o["allow-email"])) {
 		throw new Problem("CONFIRM", "--yes exige --account, --domain e --allow-email explícitos.");

@@ -1,6 +1,8 @@
 import { readdir } from "node:fs/promises";
 import { list } from "./cloudflare.js";
 import type { Cloudflare } from "./cloudflare.js";
+import { inspectEmail, plannedEmail } from "./email.js";
+import type { EmailInspection } from "./email.js";
 import { names, field, object, rows, Problem, resources } from "./model.js";
 import type { Target, Resource, Row } from "./model.js";
 import type { State } from "./state.js";
@@ -159,9 +161,43 @@ export async function pendingMigrations(cf: Cloudflare, t: Target, db?: string) 
 	return all.slice(applied.length);
 }
 
-export function plan(t: Target, state: State, pending: Array<string>, build: string) {
+export function plan(
+	t: Target,
+	state: State,
+	pending: Array<string>,
+	build: string,
+	email?: EmailInspection,
+) {
 	const ids = names(t);
-	const deploy = !state.ids.worker || state.build !== build;
+	const emailInspection = email ?? (t.emailRouting ? plannedEmail(t) : undefined);
+	const emailSummary = t.emailRouting
+		? {
+				enabled: true,
+				domain: t.mailDomain,
+				address: t.mailAddress,
+				catchAll: t.catchAll,
+				routing: emailInspection?.routing ?? "create",
+				dns: emailInspection?.dns ?? "create",
+				rule: emailInspection?.rule ?? "create",
+				subaddress: emailInspection?.subaddress ?? "create",
+				catchAllAction: emailInspection?.catchAllAction ?? "keep",
+				needsEnable: emailInspection?.needsEnable ?? true,
+			}
+		: {
+				enabled: false,
+				domain: t.mailDomain,
+				address: t.mailAddress,
+				catchAll: false,
+				routing: "keep" as const,
+				dns: "keep" as const,
+				rule: "keep" as const,
+				subaddress: "keep" as const,
+				catchAllAction: "keep" as const,
+				needsEnable: false,
+			};
+	const emailDeploy = emailSummary.rule !== "keep" || emailSummary.catchAllAction !== "keep";
+	const emailChanged = emailDeploy || emailSummary.subaddress !== "keep";
+	const deploy = !state.ids.worker || state.build !== build || emailDeploy;
 	const confirmDomain = Boolean(state.ids.worker && (!state.dns || !state.deployment));
 	const actions = resources.map((key) => ({
 		resource: key,
@@ -176,7 +212,12 @@ export function plan(t: Target, state: State, pending: Array<string>, build: str
 		build,
 		https: `https://${t.host}/health`,
 		access: t.email,
-		changed: pending.length > 0 || actions.some((step) => step.action !== "keep"),
+		email: emailSummary,
+		changed:
+			pending.length > 0 ||
+			actions.some((step) => step.action !== "keep") ||
+			emailSummary.needsEnable ||
+			emailChanged,
 	};
 }
 
@@ -223,6 +264,7 @@ export async function inspect(cf: Cloudflare, t: Target, state: State) {
 		}
 	}
 	await verifyAccess(cf, t, state);
+	const email = t.emailRouting ? await inspectEmail(cf, t, state) : undefined;
 	const pending = await pendingMigrations(cf, t, state.ids.db);
-	return plan(t, state, pending, build);
+	return plan(t, state, pending, build, email);
 }

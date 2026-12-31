@@ -27,7 +27,17 @@ async function temp(t) {
 }
 
 await test("validation rejects hosts outside the selected zone and invalid identifiers", () => {
-	assert.deepEqual(target(input), input);
+	assert.deepEqual(target(input), {
+		...input,
+		mailDomain: input.zone,
+		mailAddress: `inbox@${input.zone}`,
+		catchAll: false,
+		emailRouting: true,
+	});
+	assert.equal(
+		target({ ...input, mailAddress: "suporte@example.org" }).mailAddress,
+		"suporte@example.org",
+	);
 	assert.equal(domain("EXEMPLO.com"), "exemplo.com");
 	assert.equal(domain("ação.com"), "xn--ao-siap.com");
 	for (const change of [
@@ -42,6 +52,12 @@ await test("validation rejects hosts outside the selected zone and invalid ident
 		{ host: "*.example.org" },
 		{ host: "inbox..example.org" },
 		{ host: "1.2.3.4" },
+		{ mailDomain: "mail.example.org" },
+		{ mailDomain: "other.example.org" },
+		{ mailAddress: "inbox@other.example.org" },
+		{ mailAddress: "inbox+tag@example.org" },
+		{ mailAddress: "*@example.org" },
+		{ mailAddress: "inbox@example.org,other@example.org" },
 	]) {
 		assert.throws(() => target({ ...input, ...change }));
 	}
@@ -72,7 +88,58 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 		plan.actions.map((s) => s.resource),
 		["db", "kv", "queue", "policy", "app", "worker"],
 	);
-	assert.deepEqual(plan.migrations, ["0001_foundation.sql"]);
+	assert.deepEqual(plan.migrations, ["0001_foundation.sql", "0002_email_routing.sql"]);
+	assert.deepEqual(plan.email, {
+		enabled: true,
+		domain: input.zone,
+		address: `inbox@${input.zone}`,
+		catchAll: false,
+		routing: "create",
+		dns: "create",
+		rule: "create",
+		subaddress: "create",
+		catchAllAction: "keep",
+		needsEnable: true,
+	});
+
+	const custom = await exec(
+		process.execPath,
+		[
+			bin,
+			"plan",
+			"--offline",
+			"--domain",
+			input.zone,
+			"--allow-email",
+			input.email,
+			"--mail-address",
+			"contato@example.org",
+			"--catch-all",
+			"--json",
+		],
+		{ cwd, env: { PATH: process.env.PATH, HOME: cwd, XDG_CONFIG_HOME: cwd, CI: "1" } },
+	);
+	const customPlan = JSON.parse(custom.stdout);
+	assert.equal(customPlan.email.address, "contato@example.org");
+	assert.equal(customPlan.email.catchAll, true);
+	assert.equal(customPlan.email.catchAllAction, "create");
+
+	const disabled = await exec(
+		process.execPath,
+		[
+			bin,
+			"plan",
+			"--offline",
+			"--domain",
+			input.zone,
+			"--allow-email",
+			input.email,
+			"--no-email-routing",
+			"--json",
+		],
+		{ cwd, env: { PATH: process.env.PATH, HOME: cwd, XDG_CONFIG_HOME: cwd, CI: "1" } },
+	);
+	assert.equal(JSON.parse(disabled.stdout).email.enabled, false);
 });
 
 await test("ambiguous flags fail without applying or printing a supplied value", async () => {
@@ -80,6 +147,7 @@ await test("ambiguous flags fail without applying or printing a supplied value",
 		["plan", "--yes"],
 		["deploy", "--offline"],
 		["setup", "--yes", "--domain", input.zone, "--allow-email", input.email],
+		["plan", "--email-routing", "--no-email-routing", "--domain", input.zone],
 		["login", "--dry-run"],
 		["setup", "--unknown", "private-input"],
 	]) {

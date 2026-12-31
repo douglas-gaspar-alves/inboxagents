@@ -13,9 +13,39 @@ const target = {
 	host: "inbox.example.org",
 	name: "inboxagents",
 	email: "admin@example.org",
+	mailDomain: "example.org",
+	mailAddress: "inbox@example.org",
+	catchAll: false,
+	emailRouting: true,
 };
 const id = (digit) => digit.repeat(32);
 const dnsRecord = { id: id("9"), name: target.host, proxied: true };
+const mailRecords = () => [
+	{ type: "MX", name: target.mailDomain, content: "route1.mx.cloudflare.net", priority: 37 },
+	{ type: "MX", name: target.mailDomain, content: "route2.mx.cloudflare.net", priority: 20 },
+	{ type: "MX", name: target.mailDomain, content: "route3.mx.cloudflare.net", priority: 13 },
+	{
+		type: "TXT",
+		name: target.mailDomain,
+		content: "v=spf1 include:_spf.mx.cloudflare.net ~all",
+	},
+];
+const dkimRecords = () => [
+	{
+		type: "TXT",
+		name: `cf2024-1._domainkey.${target.mailDomain}`,
+		content: "v=DKIM1; h=sha256; k=rsa; p=test",
+	},
+];
+const literalRule = (overrides = {}) => ({
+	id: id("a"),
+	name: "inboxagents-inbox",
+	enabled: true,
+	source: "wrangler",
+	matchers: [{ type: "literal", field: "to", value: target.mailAddress }],
+	actions: [{ type: "worker", value: [target.name] }],
+	...overrides,
+});
 const policy = "zero-trust access policies";
 const app = "zero-trust access applications";
 
@@ -26,6 +56,18 @@ class FakeCloudflare {
 	migrated = false;
 	records = [];
 	deployment = "initial";
+	settingsEnabled = false;
+	subaddressEnabled = false;
+	mailRecords = [];
+	dkimRecords = [];
+	rules = [];
+	catchAll = {
+		id: "catch-all",
+		enabled: false,
+		source: "api",
+		matchers: [{ type: "all" }],
+		actions: [],
+	};
 	tables = {
 		d1: [],
 		"kv namespaces": [],
@@ -45,15 +87,35 @@ class FakeCloudflare {
 		}
 		if (command === "dns records list") {
 			assert.equal(option("zone"), target.zoneId);
-			assert.equal(option("name"), target.host);
-			return this.records;
+			if (option("name") === target.host) {
+				return this.records;
+			}
+			if (option("name") === target.mailDomain) {
+				return this.mailRecords;
+			}
+			if (option("name") === `cf2024-1._domainkey.${target.mailDomain}`) {
+				return this.dkimRecords;
+			}
+			assert.fail(option("name"));
+		}
+		if (command === "email-routing settings get") {
+			assert.equal(option("zone"), target.zoneId);
+			return { enabled: this.settingsEnabled, support_subaddress: this.subaddressEnabled };
+		}
+		if (command === "email-routing rules list-account") {
+			assert.equal(option("zone"), target.zoneId);
+			return this.rules;
+		}
+		if (command === "email-routing rules catch-all get") {
+			assert.equal(option("zone"), target.zoneId);
+			return this.catchAll;
 		}
 		if (command.startsWith("d1 query ")) {
 			assert.match(option("sql"), /^SELECT /);
-			const name = option("sql").includes("sqlite_master")
-				? "d1_migrations"
-				: "0001_foundation.sql";
-			return [{ success: true, results: this.migrated ? [{ name }] : [] }];
+			const names = option("sql").includes("sqlite_master")
+				? [{ name: "d1_migrations" }]
+				: [{ name: "0001_foundation.sql" }, { name: "0002_email_routing.sql" }];
+			return [{ success: true, results: this.migrated ? names : [] }];
 		}
 		if (command === "workers deployments list") {
 			return [{ id: this.deployment, versions: [{}] }];
@@ -97,6 +159,39 @@ class FakeCloudflare {
 			if (this.dnsRace) {
 				this.records = [dnsRecord];
 			}
+			if (this.emailRace) {
+				this.settingsEnabled = true;
+				this.rules = [literalRule({ actions: [{ type: "worker", value: ["other-worker"] }] })];
+			}
+			return "";
+		}
+		if (args[0] === "email-routing") {
+			if (args[1] === "settings") {
+				assert.deepEqual(args, [
+					"email-routing",
+					"settings",
+					"edit",
+					"--zone",
+					target.zoneId,
+					"--support-subaddress",
+					"true",
+				]);
+				this.writes.push("email-routing settings edit");
+				this.subaddressEnabled = true;
+				return "";
+			}
+			assert.deepEqual(args, ["email-routing", "enable", "--zone", target.zoneId]);
+			if (this.fail === "email-routing") {
+				throw new Error("interrupted");
+			}
+			this.writes.push("email-routing enable");
+			this.settingsEnabled = true;
+			if (!this.mailRecords.length) {
+				this.mailRecords = mailRecords();
+			}
+			if (!this.dkimRecords.length) {
+				this.dkimRecords = dkimRecords();
+			}
 			return "";
 		}
 		if (args[0] === "d1") {
@@ -111,6 +206,19 @@ class FakeCloudflare {
 		this.writes.push("deploy");
 		this.tables.workers = [{ name: target.name, id: id("8") }];
 		this.records = this.delayed ? [] : [dnsRecord];
+		if (target.emailRouting) {
+			assert.equal(this.settingsEnabled, true);
+			if (!this.emailDelayed) {
+				this.rules = [literalRule()];
+			}
+			this.catchAll = {
+				id: "catch-all",
+				enabled: target.catchAll,
+				source: target.catchAll ? "wrangler" : "api",
+				matchers: [{ type: "all" }],
+				actions: target.catchAll ? [{ type: "worker", value: [target.name] }] : [],
+			};
+		}
 		return "";
 	}
 }
@@ -143,8 +251,22 @@ await test("provisions the reviewed resources, protects the origin before deploy
 		"queues create",
 		`${policy} create`,
 		`${app} create`,
+		"email-routing enable",
+		"email-routing settings edit",
 		"deploy",
 	]);
+	assert.deepEqual(plan.email, {
+		enabled: true,
+		domain: target.mailDomain,
+		address: target.mailAddress,
+		catchAll: false,
+		routing: "create",
+		dns: "create",
+		rule: "create",
+		subaddress: "create",
+		catchAllAction: "keep",
+		needsEnable: true,
+	});
 	const config = JSON.parse(
 		await readFile(join(cwd, ".cloudflare/output/v1/workers/default/worker.config.json"), "utf8"),
 	);
@@ -156,6 +278,13 @@ await test("provisions the reviewed resources, protects the origin before deploy
 	assert.equal(config.env.EVENTS.name, "inboxagents-events");
 	assert.equal(config.triggers[0].name, config.env.EVENTS.name);
 	assert.equal(config.env.ACCESS_AUD.value, "inbox-audience");
+	assert.deepEqual(config.triggers.find((trigger) => trigger.type === "email").addresses, [
+		target.mailAddress,
+	]);
+	assert.equal(config.env.MAIL_DOMAIN.value, target.mailDomain);
+	assert.equal(config.env.MAIL_ADDRESS.value, target.mailAddress);
+	assert.equal(config.env.MAIL_CATCH_ALL.value, "false");
+	assert.equal(state.mailRule, id("a"));
 	cf.writes.length = 0;
 	await run();
 	assert.deepEqual(cf.writes, []);
@@ -183,6 +312,20 @@ await test("never takes over an existing hostname, Access rule or unowned resour
 	cf.tables["kv namespaces"] = [{ id: id("c"), title: "inboxagents-mail" }];
 	await assert.rejects(run(), { code: "CONFLICT" });
 	assert.deepEqual(cf.writes, []);
+	cf.tables["kv namespaces"] = [];
+	cf.mailRecords = [{ type: "MX", name: target.mailDomain, content: "mx.other.example" }];
+	await assert.rejects(run(), { code: "CONFLICT" });
+	assert.deepEqual(cf.writes, []);
+	cf.mailRecords = [
+		{ type: "TXT", name: target.mailDomain, content: "v=spf1 include:_spf.google.com ~all" },
+	];
+	await assert.rejects(run(), { code: "SPF" });
+	cf.mailRecords = mailRecords();
+	cf.dkimRecords = dkimRecords();
+	cf.settingsEnabled = true;
+	cf.rules = [literalRule({ actions: [{ type: "forward", value: ["someone@example.net"] }] })];
+	await assert.rejects(run(), { code: "CONFLICT" });
+	assert.deepEqual(cf.writes, []);
 });
 
 await test("rechecks DNS after the final dry run and blocks a competing record", async (t) => {
@@ -190,6 +333,74 @@ await test("rechecks DNS after the final dry run and blocks a competing record",
 	cf.dnsRace = true;
 	await assert.rejects(run(), { code: "CONFLICT" });
 	assert.equal(cf.writes.includes("deploy"), false);
+});
+
+await test("rechecks Email Routing after the final dry run and blocks a competing rule", async (t) => {
+	const { cf, run } = await fixture(t);
+	cf.emailRace = true;
+	await assert.rejects(run(), { code: "CONFLICT" });
+	assert.equal(cf.writes.includes("deploy"), false);
+});
+
+await test("a delayed routing rule is confirmed by redeploying the same build", async (t) => {
+	const { cf, run, state } = await fixture(t);
+	cf.emailDelayed = true;
+	await assert.rejects(run(), { code: "EMAIL_PENDING" });
+	assert.equal(state.ids.worker, id("8"));
+	cf.emailDelayed = false;
+	assert.equal((await run()).email.rule, "keep");
+	assert.equal(cf.writes.filter((action) => action === "deploy").length, 2);
+	assert.equal(state.mailRule, id("a"));
+});
+
+await test("catch-all is explicit and can be turned off by the managed Worker config", async (t) => {
+	const { cf, cwd, run } = await fixture(t);
+	target.catchAll = true;
+	try {
+		await run();
+		const config = JSON.parse(
+			await readFile(join(cwd, ".cloudflare/output/v1/workers/default/worker.config.json"), "utf8"),
+		);
+		assert.deepEqual(config.triggers.find((trigger) => trigger.type === "email").addresses, [
+			target.mailAddress,
+			`*@${target.mailDomain}`,
+		]);
+		assert.equal(cf.catchAll.enabled, true);
+		cf.writes.length = 0;
+		target.catchAll = false;
+		await run();
+		assert.deepEqual(cf.writes, ["deploy"]);
+		assert.equal(cf.catchAll.enabled, false);
+	} finally {
+		target.catchAll = false;
+	}
+});
+
+await test("email routing can be omitted for a legacy infrastructure-only installation", async (t) => {
+	const { cf, cwd, run } = await fixture(t);
+	target.emailRouting = false;
+	try {
+		assert.equal((await inspect(cf, target, { ids: {} })).email.enabled, false);
+		await run();
+		assert.deepEqual(cf.writes, [
+			"d1 create",
+			"migrate",
+			"kv namespaces create",
+			"queues create",
+			`${policy} create`,
+			`${app} create`,
+			"deploy",
+		]);
+		const config = JSON.parse(
+			await readFile(join(cwd, ".cloudflare/output/v1/workers/default/worker.config.json"), "utf8"),
+		);
+		assert.equal(
+			config.triggers.some((trigger) => trigger.type === "email"),
+			false,
+		);
+	} finally {
+		target.emailRouting = true;
+	}
 });
 
 await test("a delayed DNS record is confirmed without a second deploy", async (t) => {

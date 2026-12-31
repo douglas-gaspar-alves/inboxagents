@@ -32,14 +32,21 @@ export async function stage(cwd: string, t: Target, bindings?: Bindings) {
 	const path = join(dest, "workers", "default", "worker.config.json");
 	const config = object(JSON.parse(await readFile(path, "utf8")));
 	const env = object(config.env);
-	const queue = rows(config.triggers).find((trigger) => trigger.type === "queue");
+	const triggers = rows(config.triggers);
+	const queue = triggers.find((trigger) => trigger.type === "queue");
+	const emailTrigger = triggers.find((trigger) => trigger.type === "email");
 	if (
 		!queue ||
+		!emailTrigger ||
+		!Array.isArray(emailTrigger.addresses) ||
 		config.workersDev !== false ||
 		config.previewUrls !== false ||
 		object(env.DB).type !== "d1" ||
 		object(env.MAIL).type !== "kv" ||
-		object(env.EVENTS).type !== "queue"
+		object(env.EVENTS).type !== "queue" ||
+		object(env.MAIL_DOMAIN).type !== "text" ||
+		object(env.MAIL_ADDRESS).type !== "text" ||
+		object(env.MAIL_CATCH_ALL).type !== "text"
 	) {
 		throw new Problem("BUILD", "Configuração de implantação incompatível.");
 	}
@@ -50,6 +57,14 @@ export async function stage(cwd: string, t: Target, bindings?: Bindings) {
 	object(env.EVENTS).name = ids.queue;
 	object(env.DB).name = ids.db;
 	object(env.INBOX_HOST).value = t.host;
+	object(env.MAIL_DOMAIN).value = t.mailDomain;
+	object(env.MAIL_ADDRESS).value = t.mailAddress;
+	object(env.MAIL_CATCH_ALL).value = String(t.emailRouting && t.catchAll);
+	if (t.emailRouting) {
+		emailTrigger.addresses = [t.mailAddress, ...(t.catchAll ? [`*@${t.mailDomain}`] : [])];
+	} else {
+		config.triggers = triggers.filter((trigger) => trigger !== emailTrigger);
+	}
 	if (bindings) {
 		object(env.DB).id = bindings.db;
 		object(env.MAIL).id = bindings.kv;

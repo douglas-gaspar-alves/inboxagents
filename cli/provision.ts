@@ -7,6 +7,7 @@ import {
 	resourceId,
 	verifyAccess,
 } from "./inspect.js";
+import { enableEmail, enableSubaddress, verifyEmail } from "./email.js";
 import { field, names, object, Problem } from "./model.js";
 import type { Target } from "./model.js";
 import type { State } from "./state.js";
@@ -84,12 +85,31 @@ export async function apply(
 	if (!aud || !ids.kv || !ids.queue) {
 		throw new Problem("BINDINGS", "Recursos incompletos. Publicação bloqueada.");
 	}
+	if (t.emailRouting && current.email.needsEnable) {
+		await enableEmail(cf, t);
+		state.mailEnabled = true;
+		await save(state);
+	}
+	if (t.emailRouting && current.email.subaddress === "create") {
+		await enableSubaddress(cf, t);
+		state.mailEnabled = true;
+		await save(state);
+	}
 	if (current.deploy) {
 		await publish(cf, cwd, t, { db: ids.db, kv: ids.kv, aud }, async () => {
 			// Recheck after the dry run. Headless cf deploy can replace pre-existing records.
 			const ready = await inspect(cf, t, state);
-			if (ready.build !== current.build || ready.migrations.length) {
-				throw new Problem("STALE", "O build ou as migrations mudaram antes do deploy.");
+			if (
+				ready.build !== current.build ||
+				ready.migrations.length ||
+				ready.email.needsEnable ||
+				ready.email.rule !== current.email.rule ||
+				ready.email.catchAllAction !== current.email.catchAllAction
+			) {
+				throw new Problem(
+					"STALE",
+					"O build, as migrations ou o Email Routing mudaram antes do deploy.",
+				);
 			}
 		});
 		const remote = object(await cf.json(["workers", "get", t.name], t.account));
@@ -100,6 +120,13 @@ export async function apply(
 		ids.worker = worker;
 		state.build = current.build;
 		delete state.deployment;
+		await save(state);
+	}
+	if (t.emailRouting) {
+		const routes = await verifyEmail(cf, t, state);
+		state.mailRule = routes.ruleId;
+		state.mailCatchAll = routes.catchAllId;
+		state.mailEnabled = true;
 		await save(state);
 	}
 	if (!state.deployment || !state.dns) {

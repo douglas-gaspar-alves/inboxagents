@@ -1,6 +1,6 @@
 # Plano de implementação
 
-As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.3.0`. A criação de recursos remotos foi simulada nos testes.
+As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.4.0`. A criação de recursos remotos foi simulada nos testes.
 
 ## Fase 01 · Fundação
 
@@ -32,12 +32,25 @@ As tarefas marcadas abaixo têm código e cobertura local na versão experimenta
 - [x] IA-020 — Domínio personalizado e teste HTTPS sem credenciais.
 - [x] IA-021 — Política e aplicação Cloudflare Access antes da publicação.
 
+## Fase 04 · Email Routing e recebimento
+
+- [x] IA-022 — Inventário de MX, SPF, DKIM e regras existentes, com bloqueio de conflitos externos.
+- [x] IA-023 — Habilitação do Email Routing na raiz da zona com registros gerenciados.
+- [x] IA-024 — Endereço principal configurável, subaddressing com `+detalhe` e catch-all somente por opt-in explícito.
+- [x] IA-025 — Trigger declarativo de e-mail no Build Output privado do instalador.
+- [x] IA-026 — Handler `email()` com validação de destinatário e limite de 25 MiB.
+- [x] IA-027 — Captura idempotente do MIME bruto no KV e dos metadados no D1.
+- [x] IA-028 — Evento `mail.received` na Queue e marcação assíncrona como indexada.
+- [x] IA-029 — Plano, status e retomada incluindo DNS, regra literal e catch-all.
+- [x] IA-030 — Testes locais de Worker, CLI simulado, conflitos e pacote isolado.
+
 ## Validação em uma conta de testes
 
 - [ ] Confirmar os contratos das APIs remotas, os escopos mínimos e a emissão do certificado.
 - [ ] Validar `GET /health` com o administrador e o bloqueio de uma segunda identidade.
 - [ ] Repetir `setup` sem novas alterações e observar uma sonda `infra.probe` na fila real.
+- [ ] Enviar uma mensagem de teste ao endereço principal e confirmar D1, KV e fila sem expor o conteúdo.
 
 ## Próximas fases
 
-O trabalho de e-mail inclui roteamento, recebimento, armazenamento da caixa postal, envio conforme os recursos disponíveis no plano da Cloudflare, API HTTP e MCP. A versão atual não altera MX, SPF, DKIM ou DMARC e não oferece um servidor SMTP.
+O recebimento bruto já está capturado. As próximas etapas incluem leitura e anexos da caixa postal, envio conforme os recursos disponíveis no plano da Cloudflare, API HTTP e MCP. A Fase 04 pode ativar MX/SPF/DKIM gerenciados na raiz quando não há conflito, mas não altera manualmente um SPF existente nem oferece um servidor SMTP.

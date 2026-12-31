@@ -72,9 +72,35 @@ export interface Target {
 	host: string;
 	email: string;
 	name: string;
+	mailDomain: string;
+	mailAddress: string;
+	catchAll: boolean;
+	emailRouting: boolean;
 }
 
-export function target(input: Target): Target {
+export type TargetInput = Omit<Target, "mailDomain" | "mailAddress" | "catchAll" | "emailRouting"> &
+	Partial<Pick<Target, "mailDomain" | "mailAddress" | "catchAll" | "emailRouting">>;
+
+function mailboxAddress(value: string): string {
+	const email = value.toLowerCase();
+	const parts = email.split("@");
+	if (
+		parts.length !== 2 ||
+		email.length > 254 ||
+		!/^[a-z0-9_.-]{1,64}$/.test(parts[0] ?? "") ||
+		(parts[0]?.startsWith(".") ?? true) ||
+		email.includes("..") ||
+		email.includes(".@")
+	) {
+		throw new Problem(
+			"MAIL_ADDRESS",
+			"Informe um endereço de caixa válido, sem plus addressing ou catch-all.",
+		);
+	}
+	return email;
+}
+
+export function target(input: TargetInput): Target {
 	const zone = domain(input.zone);
 	const host = domain(input.host);
 	if (!host.endsWith(`.${zone}`)) {
@@ -91,6 +117,20 @@ export function target(input: Target): Target {
 		throw new Problem("EMAIL", "Informe um único e-mail válido para o Access.");
 	}
 	domain(email.split("@")[1] ?? "");
+	const mailDomain = domain(input.mailDomain ?? zone);
+	if (mailDomain !== zone) {
+		throw new Problem(
+			"EMAIL_DOMAIN",
+			"Na Fase 04, o Email Routing usa o domínio raiz da zona selecionada.",
+		);
+	}
+	const mailAddress = mailboxAddress(input.mailAddress ?? `inbox@${mailDomain}`);
+	if (domain(mailAddress.split("@")[1] ?? "") !== mailDomain) {
+		throw new Problem(
+			"MAIL_ADDRESS",
+			"O endereço da caixa precisa ficar no domínio de e-mail selecionado.",
+		);
+	}
 	if (!/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(input.name)) {
 		throw new Problem("NAME", "Use 2 a 48 caracteres: letras minúsculas, números e hifens.");
 	}
@@ -101,6 +141,10 @@ export function target(input: Target): Target {
 		zone,
 		host,
 		email,
+		mailDomain,
+		mailAddress,
+		catchAll: input.catchAll ?? false,
+		emailRouting: input.emailRouting ?? true,
 	};
 }
 
