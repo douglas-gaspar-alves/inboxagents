@@ -5,9 +5,9 @@
 
 CLI em TypeScript para instalar a infraestrutura de um backend de e-mail na Cloudflare. O projeto usa um Worker com domínio HTTPS protegido por Cloudflare Access, banco D1, Workers KV, uma fila de eventos, Email Routing de entrada e Email Sending pelo binding do Worker. Todo o processamento remoto roda na Cloudflare.
 
-**Versão 0.8.0 · experimental.** As fases 1 a 8 cobrem o instalador, o provisionamento, o roteamento de entrada, a caixa postal, o envio transacional, a API versionada com tokens e o servidor MCP. O Worker expõe `GET /health`, a API `/v1` de leitura/organização/envio e o endpoint MCP `/mcp` para agentes de IA. Um servidor SMTP próprio continua fora do escopo.
+**Versão 0.9.0 · experimental.** As nove fases cobrem o instalador, o provisionamento, o roteamento de entrada, a caixa postal, o envio transacional, a API versionada, o MCP e os controles operacionais. O Worker expõe `GET /health`, a API `/v1` e o endpoint MCP `/mcp`. O envio usa o binding da Cloudflare. O instalador não configura SMTP.
 
-Veja as [63 tarefas implementadas e o que falta validar](ROADMAP.md). Para contribuir, leia o [guia de contribuição](CONTRIBUTING.md).
+Veja as [80 tarefas e a validação remota pendente](ROADMAP.md). Para contribuir, leia o [guia de contribuição](CONTRIBUTING.md).
 
 ## Testar sem uma conta
 
@@ -27,10 +27,10 @@ Para disponibilizar o comando `inboxagents` no terminal durante o desenvolviment
 
 ### Instalar em outra máquina
 
-Depois do build, `npm pack` gera `inboxagents-0.8.0.tgz`. Copie o arquivo para o agente de destino, com Node.js e npm disponíveis, e execute:
+Depois do build, `npm pack` gera `inboxagents-0.9.0.tgz`. Copie o arquivo para o agente de destino, com Node.js e npm disponíveis, e execute:
 
 ```bash
-npm install -g ./inboxagents-0.8.0.tgz
+npm install -g ./inboxagents-0.9.0.tgz
 inboxagents install-cf
 inboxagents plan --offline --domain example.org --allow-email admin@example.org --json
 ```
@@ -39,7 +39,7 @@ No pacote, o primeiro comando conectado também prepara o `cf` automaticamente. 
 
 ## Instalar em uma conta Cloudflare
 
-Você precisará de uma zona ativa, um subdomínio HTTPS livre, [Zero Trust configurado](https://developers.cloudflare.com/cloudflare-one/setup/) e uma forma de login no Access para o e-mail escolhido. Use primeiro um domínio de testes. A validação automatizada da versão 0.8.0 usa simulação das operações remotas.
+Você precisará de uma zona ativa, um subdomínio HTTPS livre, [Zero Trust configurado](https://developers.cloudflare.com/cloudflare-one/setup/) e uma forma de login no Access para o e-mail escolhido. Use primeiro um domínio de testes. A validação automatizada da versão 0.9.0 usa simulação das operações remotas.
 
 Na Fase 04, o Email Routing é configurado no domínio raiz da zona. O endereço principal padrão é `inbox@<zona>`; altere com `--mail-address`. O plano confere MX, SPF e DKIM e para diante de registros ou regras de outro provedor ou Worker, sem substituí-los. Um SPF existente precisa ser combinado manualmente para incluir `include:_spf.mx.cloudflare.net`. Para manter apenas a infraestrutura das fases anteriores, use `--no-email-routing`.
 
@@ -108,10 +108,16 @@ A API versionada (`/v1`, com os caminhos antigos mantidos por compatibilidade) a
 - `POST /v1/tokens`, `GET /v1/tokens`, `DELETE /v1/tokens/:id` — somente Access administrador; revogação não apaga o registro
 - `GET /v1/openapi.json` — documento OpenAPI 3.1 (`mailbox:read` para tokens)
 
-```bash
-curl https://inbox.example.org/v1/messages \
-  -H "Authorization: Bearer ia_EXEMPLO"
-```
+**O Access protege o hostname inteiro antes do Worker.** O Bearer limita as permissões dentro da aplicação. Sozinho, pode receber redirecionamento para login ou 403. Os exemplos pressupõem um cliente com sessão Access autorizada. O instalador cria apenas a política de e-mail do administrador; não fornece autenticação autônoma de máquina. Não compartilhe a sessão administrativa com agentes. O instalador interrompe a execução se detectar ampliação da política gerenciada.
+
+### Operação e atualização
+
+Ao atualizar, revise `plan` e aplique `setup` com os mesmos parâmetros e estado da instalação. A migração `0005_operations.sql` preserva tokens existentes. O Worker exige esquema 5 ou superior. Antes de atualizar, guarde uma cópia protegida do estado local e faça backup de D1 e KV. Em caso de falha, preserve os dados e volte ao bundle anterior compatível; não apague tabelas para repetir a migração.
+
+- Cada token tem 60 requisições por minuto de calendário, somando API, aliases e MCP, inclusive chamadas autenticadas negadas por escopo. Ao receber `429`, aguarde `Retry-After` (60 segundos). O administrador via Access não usa essa cota. Cada admissão grava no D1.
+- `GET /v1/metrics` (administrador) agrupa mensagens armazenadas por direção e estado, incluindo lixeira, e mostra tokens ativos e chamadas desses tokens no minuto atual. É uma fotografia do banco; a consulta percorre as mensagens. Evite consultas frequentes.
+- `POST /v1/tokens/:id/rotate` (administrador) substitui imediatamente a credencial ativa, preservando ID, escopos, validade e cota. Guarde a resposta diretamente no gerenciador de segredos. Se a resposta se perder, faça nova rotação. Para transição sem interrupção, crie outro token, teste e revogue o antigo.
+- Informe `X-Request-Id` ao investigar falhas HTTP da API ou MCP. As respostas de ferramentas com `isError` podem chegar com HTTP 200. Os clientes devem enviar `Content-Type: application/json` no MCP. Quando presente, `Origin` deve coincidir com a origem do serviço.
 
 Para enviar e responder:
 
@@ -135,7 +141,7 @@ O remetente é restrito no binding ao endereço configurado. No plano gratuito, 
 }
 ```
 
-Para verificar a instalação, abra `https://inbox.example.org/health` no seu domínio e autentique-se pelo Access. Com o banco migrado, KV disponível e a fila configurada, a resposta é `{"status":"ok","schema":4}`. O teste anônimo do `status` distingue login (`access-login`), acesso negado (`denied`) e certificado ou resposta ainda sem confirmação (`pending`). Uma resposta HTTP de sucesso sem autenticação é tratada como erro.
+Para verificar a instalação, abra `https://inbox.example.org/health` no seu domínio e autentique-se pelo Access. Com o banco migrado, KV disponível e a fila configurada, a resposta é `{"status":"ok","schema":5}`. O teste anônimo do `status` distingue login (`access-login`), acesso negado (`denied`) e certificado ou resposta ainda sem confirmação (`pending`). Uma resposta HTTP de sucesso sem autenticação é tratada como erro.
 
 ### Permissões e custos
 

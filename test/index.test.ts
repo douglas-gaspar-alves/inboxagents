@@ -5,6 +5,8 @@ import foundation from "../migrations/0001_foundation.sql?raw";
 import routing from "../migrations/0002_email_routing.sql?raw";
 import mailbox from "../migrations/0003_mailbox_sending.sql?raw";
 import tokens from "../migrations/0004_api_tokens.sql?raw";
+import operations from "../migrations/0005_operations.sql?raw";
+import { boundedText } from "../src/body";
 import { apiRequest } from "../src/api";
 import { handleMcp } from "../src/mcp";
 import worker, { health, receiveEmail } from "../src/index";
@@ -24,7 +26,7 @@ beforeEach(async () => {
 	);
 	// Execute the same complete SQL statements as the CLI migrations.
 	await env.DB.exec(
-		`${migrationSql(foundation)} ${migrationSql(routing)} ${migrationSql(mailbox)} ${migrationSql(tokens)}`,
+		`${migrationSql(foundation)} ${migrationSql(routing)} ${migrationSql(mailbox)} ${migrationSql(tokens)} ${migrationSql(operations)}`,
 	);
 });
 
@@ -85,7 +87,7 @@ it("requires the selected audience and hostname", async () => {
 it("checks the schema and the local KV binding behind Access", async () => {
 	await env.MAIL.put("infra:probe", "test");
 	const response = await health(new Request(url), env, env.ACCESS_AUD);
-	expect(await response.json()).toEqual({ status: "ok", schema: 4 });
+	expect(await response.json()).toEqual({ status: "ok", schema: 5 });
 	expect(response.headers.get("cache-control")).toBe("no-store");
 	expect((await health(new Request(url, { method: "POST" }), env, env.ACCESS_AUD)).status).toBe(
 		405,
@@ -321,7 +323,9 @@ it("parses, lists, reads and downloads a received message with attachments", asy
 	expect(attachment.headers.get("content-type")).toBe("text/plain");
 
 	const raw = await api(`/messages/${id}/raw`);
-	expect(await raw.text()).toContain("Message-ID: <invoice@example.net>");
+	expect(new TextDecoder().decode(await raw.arrayBuffer())).toContain(
+		"Message-ID: <invoice@example.net>",
+	);
 
 	const patched = await api(`/messages/${id}`, {
 		method: "PATCH",
@@ -494,6 +498,113 @@ function bearerApi(path: string, token: string, init: RequestInit = {}): Promise
 	headers.set("authorization", `Bearer ${token}`);
 	return apiRequest(new Request(`https://inbox.localhost${path}`, { ...init, headers }), env);
 }
+
+it("rotates only active tokens as admin without changing scopes", async () => {
+	const token = `ia_${crypto.randomUUID()}`;
+	const id = await seedToken(token, ["mailbox:read"]);
+	const path = `/v1/tokens/${id}/rotate`;
+	const post = { method: "POST" };
+	expect((await bearerApi(path, token, post)).status).toBe(403);
+	const rotated = await api(path, post);
+	expect(rotated.status).toBe(200);
+	const next = responseString(await rotated.json(), "token");
+	expect((await bearerApi("/v1/messages", token)).status).toBe(401);
+	expect((await bearerApi("/v1/messages", next)).status).toBe(200);
+	expect((await bearerApi("/v1/send", next, post)).status).toBe(403);
+	const listed = await (await api("/v1/tokens")).text();
+	expect(listed).not.toContain(next);
+	expect(listed).not.toContain('"rotatedAt":null');
+	await api(`/v1/tokens/${id}`, { method: "DELETE" });
+	expect((await api(path, post)).status).toBe(404);
+	const expired = await seedToken(`ia_${crypto.randomUUID()}`, ["send"], {
+		expiresAt: "2000-01-01T00:00:00Z",
+	});
+	expect((await api(`/v1/tokens/${expired}/rotate`, post)).status).toBe(404);
+});
+
+it("shares the minute quota across API and MCP and resets it", async () => {
+	const token = `ia_${crypto.randomUUID()}`;
+	const id = await seedToken(token, ["mailbox:read"]);
+	await env.DB.prepare(
+		"UPDATE api_tokens SET request_count=59, window_minute=unixepoch()/60 WHERE id=?",
+	)
+		.bind(id)
+		.run();
+	expect((await bearerApi("/messages", token)).status).toBe(200);
+	const denied = await mcp({ jsonrpc: "2.0", method: "ping", id: 1 }, token);
+	expect(denied.status).toBe(429);
+	expect(denied.headers.get("retry-after")).toBe("60");
+	expect((await bearerApi("/v1/messages", token)).status).toBe(429);
+	await env.DB.exec("UPDATE api_tokens SET window_minute=window_minute-1");
+	expect((await bearerApi("/v1/messages", token)).status).toBe(200);
+});
+
+it("returns bounded raw MIME through the MCP tool", async () => {
+	const id = await receiveAndParse(invoiceRaw, "<invoice@example.net>");
+	const response = await mcp({
+		jsonrpc: "2.0",
+		id: 1,
+		method: "tools/call",
+		params: { name: "get_raw_message", arguments: { id } },
+	});
+	expect(await response.json()).toMatchObject({
+		result: {
+			structuredContent: { id, raw: expect.stringContaining("Message-ID: <invoice@example.net>") },
+		},
+	});
+});
+
+it("restricts aggregate metrics to Access and omits message and token data", async () => {
+	const token = `ia_${crypto.randomUUID()}`;
+	await seedToken(token, ["send", "mailbox:read", "mailbox:write"]);
+	await receiveAndParse(invoiceRaw, "<invoice@example.net>");
+	expect((await bearerApi("/v1/metrics", token)).status).toBe(403);
+	const metrics = await (await api("/v1/metrics")).json();
+	expect(metrics).toMatchObject({ tokens: { active: 1 }, mail: [{ direction: "in", total: 1 }] });
+	expect(JSON.stringify(metrics)).not.toMatch(/invoice|@|test-token|ia_/i);
+});
+
+it("rejects foreign origins on both transports even with a valid token", async () => {
+	const token = `ia_${crypto.randomUUID()}`;
+	await seedToken(token, ["mailbox:read"]);
+	const headers = {
+		authorization: `Bearer ${token}`,
+		origin: "http://inbox.localhost",
+		"content-type": "application/json",
+	};
+	for (const path of ["/mcp", "/v1/mcp", "/v1/messages"]) {
+		const response = await worker.fetch(
+			new Request(`https://inbox.localhost${path}`, { method: "POST", headers }),
+			env,
+			createExecutionContext(),
+		);
+		expect(response.status).toBe(403);
+		expect(response.headers.get("x-request-id")).toBeTruthy();
+	}
+	expect(
+		(await handleMcp(new Request("https://inbox.localhost/mcp", { method: "POST" }), env)).status,
+	).toBe(415);
+});
+
+it("counts streamed bytes before decoding and cancels excess input", async () => {
+	let cancelled = false;
+	const stream = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			controller.enqueue(new Uint8Array(8));
+		},
+		cancel() {
+			cancelled = true;
+		},
+	});
+	expect(await boundedText(new Request(url, { method: "POST", body: stream }), 10)).toBeNull();
+	expect(cancelled).toBe(true);
+	expect(await boundedText(new Request(url, { method: "POST", body: "á" }), 2)).toBe("á");
+});
+
+it("reports an unavailable Worker before the operations migration", async () => {
+	await env.DB.exec("DELETE FROM inboxagents_schema WHERE version=5");
+	expect((await health(new Request(url), env, env.ACCESS_AUD)).status).toBe(503);
+});
 
 it("creates, scopes, lists and revokes API tokens", async () => {
 	const created = await api("/v1/tokens", {

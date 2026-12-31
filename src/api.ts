@@ -11,6 +11,7 @@ import {
 } from "./mail.js";
 import type { MessageRow, StoredAttachment, StoredMailbox, StoredMessage } from "./mail.js";
 import { openApiDocument } from "./openapi.js";
+import { boundedText } from "./body.js";
 
 class ApiError extends Error {
 	constructor(
@@ -32,7 +33,11 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
 }
 
 function failure(error: ApiError): Response {
-	return json({ error: { code: error.code, message: error.message } }, error.status);
+	return json(
+		{ error: { code: error.code, message: error.message } },
+		error.status,
+		error.status === 429 ? { "Retry-After": "60" } : {},
+	);
 }
 
 function badRequest(message = "Invalid request."): ApiError {
@@ -72,12 +77,8 @@ function isRecord(value: unknown): value is JsonObject {
 }
 
 async function readJson(request: Request, maxBytes: number): Promise<JsonValue> {
-	const length = Number(request.headers.get("content-length") ?? "");
-	if (Number.isFinite(length) && length > maxBytes) {
-		throw new ApiError(413, "PAYLOAD_TOO_LARGE", "Request body is too large.");
-	}
-	const text = await request.text();
-	if (encoder.encode(text).byteLength > maxBytes) {
+	const text = await boundedText(request, maxBytes);
+	if (text === null) {
 		throw new ApiError(413, "PAYLOAD_TOO_LARGE", "Request body is too large.");
 	}
 	try {
@@ -1119,6 +1120,7 @@ interface TokenRow {
 	expires_at: string | null;
 	revoked_at: string | null;
 	last_used_at: string | null;
+	rotated_at: string | null;
 }
 
 function parseTokenScopes(value: string): Set<TokenScope> {
@@ -1160,7 +1162,8 @@ export async function resolveAuth(
 	identityEmail?: string,
 ): Promise<AuthContext> {
 	const url = new URL(request.url);
-	if (url.hostname !== env.INBOX_HOST) {
+	const origin = request.headers.get("origin");
+	if (url.hostname !== env.INBOX_HOST || (origin !== null && origin !== url.origin)) {
 		throw new ApiError(403, "FORBIDDEN", "Access denied.");
 	}
 	const authorization = request.headers.get("authorization");
@@ -1179,12 +1182,17 @@ export async function resolveAuth(
 		if (!row || row.revoked_at || (row.expires_at && Date.parse(row.expires_at) <= Date.now())) {
 			throw new ApiError(401, "UNAUTHORIZED", "Invalid API token.");
 		}
-		try {
-			await env.DB.prepare("UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?")
-				.bind(row.id)
-				.run();
-		} catch {
-			// Last-used bookkeeping must not break an otherwise valid request.
+		// Recheck the credential in the same statement that claims the quota.
+		const claim = await env.DB.prepare(`UPDATE api_tokens SET
+			request_count = CASE WHEN window_minute = unixepoch()/60 THEN request_count + 1 ELSE 1 END,
+			window_minute = unixepoch()/60, last_used_at = CURRENT_TIMESTAMP
+			WHERE id = ? AND token_hash = ? AND revoked_at IS NULL
+			AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+			AND (window_minute <> unixepoch()/60 OR request_count < 60)`)
+			.bind(row.id, hash)
+			.run();
+		if (!claim.meta.changes) {
+			throw new ApiError(429, "RATE_LIMITED", "Token unavailable or rate limit reached.");
 		}
 		return { via: "token", id: row.id, prefix: row.prefix, scopes: parseTokenScopes(row.scopes) };
 	}
@@ -1225,6 +1233,7 @@ function tokenSummary(row: TokenRow) {
 		expiresAt: row.expires_at,
 		revokedAt: row.revoked_at,
 		lastUsedAt: row.last_used_at,
+		rotatedAt: row.rotated_at,
 	};
 }
 
@@ -1274,7 +1283,7 @@ async function createToken(request: Request, env: Env, auth: AuthContext): Promi
 async function listTokens(env: Env, auth: AuthContext): Promise<Response> {
 	requireAdmin(auth);
 	const rows = await env.DB.prepare(
-		"SELECT id, name, token_hash, prefix, scopes, created_at, expires_at, revoked_at, last_used_at FROM api_tokens ORDER BY created_at DESC, id DESC",
+		"SELECT id, name, prefix, scopes, created_at, expires_at, revoked_at, last_used_at, rotated_at FROM api_tokens ORDER BY created_at DESC, id DESC",
 	).all<TokenRow>();
 	return json({ tokens: rows.results.map(tokenSummary) });
 }
@@ -1295,6 +1304,22 @@ async function revokeToken(env: Env, auth: AuthContext, id: string): Promise<Res
 	return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 }
 
+async function rotateToken(env: Env, auth: AuthContext, id: string): Promise<Response> {
+	requireAdmin(auth);
+	const token = generateApiToken();
+	const prefix = token.slice(0, 12);
+	const result = await env.DB.prepare(`UPDATE api_tokens SET token_hash = ?, prefix = ?,
+		rotated_at = CURRENT_TIMESTAMP, last_used_at = NULL
+		WHERE id = ? AND revoked_at IS NULL
+		AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))`)
+		.bind(await sha256Hex(token), prefix, id)
+		.run();
+	if (!result.meta.changes) {
+		throw new ApiError(404, "NOT_FOUND", "Active token not found.");
+	}
+	return json({ id, prefix, token });
+}
+
 export async function handleApi(request: Request, env: Env, auth: AuthContext): Promise<Response> {
 	try {
 		const url = new URL(request.url);
@@ -1308,7 +1333,27 @@ export async function handleApi(request: Request, env: Env, auth: AuthContext): 
 			requireScopes(auth, ["mailbox:read"]);
 			return json(openApiDocument);
 		}
+		if (routePath === "/metrics") {
+			requireAdmin(auth);
+			if (request.method !== "GET") {
+				return failure(methodNotAllowed(["GET"]));
+			}
+			const [mail, tokens] = await env.DB.batch([
+				env.DB.prepare(`SELECT direction, status, parse_status, send_status, COUNT(*) AS total
+					FROM mail_receipts GROUP BY direction, status, parse_status, send_status`),
+				env.DB.prepare(`SELECT COUNT(*) AS active,
+					COALESCE(SUM(CASE WHEN window_minute = unixepoch()/60 THEN request_count ELSE 0 END),0) AS requests_this_minute
+					FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))`),
+			]);
+			return json({ mail: mail.results, tokens: tokens.results[0] });
+		}
 		if (segments[0] === "tokens") {
+			if (segments.length === 3 && segments[2] === "rotate") {
+				if (request.method !== "POST") {
+					return failure(methodNotAllowed(["POST"]));
+				}
+				return await rotateToken(env, auth, segments[1] ?? "");
+			}
 			if (segments.length === 1) {
 				if (request.method === "GET") {
 					return await listTokens(env, auth);

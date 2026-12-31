@@ -24,7 +24,7 @@ export async function health(request: Request, env: Env, audience?: string): Pro
 			),
 			env.MAIL.get("infra:probe", "stream").then((stream) => stream?.cancel()),
 		]);
-		if (schema && env.EVENTS) {
+		if (schema && schema >= 5 && env.EVENTS) {
 			return Response.json({ status: "ok", schema }, { headers });
 		}
 	} catch {
@@ -40,6 +40,7 @@ export default {
 			return health(request, env, ctx.access?.aud);
 		}
 		if (
+			url.pathname === "/mcp" ||
 			url.pathname === "/send" ||
 			url.pathname === "/messages" ||
 			url.pathname.startsWith("/messages/") ||
@@ -52,19 +53,21 @@ export default {
 			} catch {
 				identityEmail = undefined;
 			}
-			if (url.pathname === "/mcp" || url.pathname === "/v1/mcp") {
-				return handleMcp(request, env, ctx.access?.aud, identityEmail);
+			const isMcp = url.pathname === "/mcp" || url.pathname === "/v1/mcp";
+			const handler = isMcp ? handleMcp : apiRequest;
+			const response = await handler(request, env, ctx.access?.aud, identityEmail);
+			if (!response.headers.has("X-Request-Id")) {
+				response.headers.set("X-Request-Id", crypto.randomUUID());
 			}
-			return apiRequest(request, env, ctx.access?.aud, identityEmail);
-		}
-		if (url.pathname === "/mcp") {
-			let identityEmail: string | undefined;
-			try {
-				identityEmail = (await ctx.access?.getIdentity())?.email;
-			} catch {
-				identityEmail = undefined;
+			if (response.status >= 400) {
+				console.warn({
+					event: "request_failed",
+					service: isMcp ? "mcp" : "api",
+					status: response.status,
+					requestId: response.headers.get("X-Request-Id"),
+				});
 			}
-			return handleMcp(request, env, ctx.access?.aud, identityEmail);
+			return response;
 		}
 		return new Response(null, { status: 404 });
 	},

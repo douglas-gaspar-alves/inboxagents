@@ -1,6 +1,6 @@
 # Plano de implementação
 
-As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.8.0`. A criação de recursos remotos foi simulada nos testes.
+As tarefas marcadas abaixo foram implementadas ou documentadas na versão experimental `0.9.0`. A criação de recursos remotos foi simulada nos testes.
 
 ## Fase 01 · Fundação
 
@@ -85,9 +85,31 @@ As tarefas marcadas abaixo têm código e cobertura local na versão experimenta
 - [x] IA-058 — `tools/list` filtrado pelos escopos do token ou do Access.
 - [x] IA-059 — Ferramentas de leitura: saúde, listagem/busca, detalhe, bruto (limitado) e anexo em base64 (limitado).
 - [x] IA-060 — Ferramentas de escrita: flags, lixeira/exclusão permanente, envio idempotente e resposta com threading.
-- [x] IA-061 — Validação de `Origin` para conexões sem Bearer e de `MCP-Protocol-Version` quando presente.
+- [x] IA-061 — Validação de `Origin` (reforçada na fase 09 para conexões com Bearer) e de `MCP-Protocol-Version` quando presente.
 - [x] IA-062 — Erros de ferramenta com `isError:true`, mantendo falhas de protocolo como erros JSON-RPC.
 - [x] IA-063 — Testes locais de initialize/list/call, escopos e ferramenta desconhecida.
+
+## Fase 09 · Segurança e operação
+
+Detalhamento definido no fechamento da versão 0.9.0 a partir das prioridades operacionais.
+
+- [x] IA-064 — Migração incremental para contadores e data de rotação.
+- [x] IA-065 — Saúde indisponível com esquema desatualizado.
+- [x] IA-066 — Cota atômica por token compartilhada pela API e pelo MCP.
+- [x] IA-067 — Resposta 429 com `Retry-After` nos dois protocolos.
+- [x] IA-068 — Rotação administrativa de tokens ativos sem ampliar permissões.
+- [x] IA-069 — Data de rotação na listagem sem consultar o hash.
+- [x] IA-070 — Métricas administrativas agregadas de mensagens e tokens.
+- [x] IA-071 — Validação de origem inclusive para Bearer.
+- [x] IA-072 — Validação de tipo de conteúdo no MCP.
+- [x] IA-073 — Leitura incremental com limite de bytes na API e no MCP.
+- [x] IA-074 — Limite durante a leitura de MIME bruto pelo MCP.
+- [x] IA-075 — Identificador de requisição nos caminhos da API e do MCP.
+- [x] IA-076 — Logs de falhas HTTP sem corpo, cabeçalhos ou parâmetros.
+- [x] IA-077 — Contrato OpenAPI de métricas e rotação.
+- [x] IA-078 — Testes de autorização, rotação, cotas e limites.
+- [x] IA-079 — Guia de atualização, recuperação e limites do Access.
+- [x] IA-080 — Validação de build, migrações locais e pacote instalável.
 
 ## Validação em uma conta de testes
 
@@ -99,6 +121,6 @@ As tarefas marcadas abaixo têm código e cobertura local na versão experimenta
 - [ ] Confirmar em uma conta paga se o envio a destinatários externos cumpre SPF/DKIM/DMARC sem cair em spam.
 - [ ] Criar um token real pelo Access, usá-lo na `/v1` e no MCP a partir de um cliente Streamable HTTP e revogá-lo.
 
-## Próximas fases
+## Fora da versão 0.9.0
 
-A API `/v1` e o MCP já existem sobre a caixa postal e o binding de envio. Uma próxima fase pode tratar de endurecimento operacional (ex.: webhooks com assinatura, limites/observabilidade dedicados, rotação assistida de tokens e publicação npm). Não há um servidor SMTP próprio: o envio externo por SMTP/REST da Cloudflare, quando for exposto, deve usar credenciais separadas e nunca as credenciais de administração da instalação.
+Webhooks assinados, política Access para clientes autônomos, SMTP externo e publicação no npm ficam fora desta versão. O envio usa o binding do Worker.

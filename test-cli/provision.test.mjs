@@ -157,6 +157,7 @@ class FakeCloudflare {
 						{ name: "0002_email_routing.sql" },
 						{ name: "0003_mailbox_sending.sql" },
 						{ name: "0004_api_tokens.sql" },
+						{ name: "0005_operations.sql" },
 					];
 			return [{ success: true, results: this.migrated ? names : [] }];
 		}

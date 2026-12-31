@@ -2,7 +2,7 @@ export const openApiDocument = {
 	openapi: "3.1.0",
 	info: {
 		title: "InboxAgents API",
-		version: "0.8.0",
+		version: "0.9.0",
 		description:
 			"Mailbox and transactional sending API. Authenticate with Cloudflare Access as the configured administrator, or with a scoped Bearer API token.",
 	},
@@ -309,8 +309,33 @@ export const openApiDocument = {
 				},
 			},
 		},
+		"/v1/metrics": {
+			get: {
+				operationId: "getMetrics",
+				security: [{ access: [] }],
+				responses: {
+					"200": { description: "Aggregate mail and active token counts" },
+					"403": { $ref: "#/components/responses/Forbidden" },
+				},
+			},
+		},
+		"/v1/tokens/{id}/rotate": {
+			parameters: [
+				{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+			],
+			post: {
+				operationId: "rotateToken",
+				security: [{ access: [] }],
+				responses: {
+					"200": { description: "New credential returned once; old token invalidated" },
+					"404": { $ref: "#/components/responses/NotFound" },
+					"403": { $ref: "#/components/responses/Forbidden" },
+				},
+			},
+		},
 		"/v1/tokens": {
 			get: {
+				security: [{ access: [] }],
 				summary: "List API tokens (Access administrator only)",
 				operationId: "listTokens",
 				responses: {
@@ -321,6 +346,7 @@ export const openApiDocument = {
 			post: {
 				summary: "Create an API token (Access administrator only; secret returned once)",
 				operationId: "createToken",
+				security: [{ access: [] }],
 				requestBody: {
 					required: true,
 					content: {
@@ -341,6 +367,7 @@ export const openApiDocument = {
 			delete: {
 				summary: "Revoke an API token (Access administrator only)",
 				operationId: "revokeToken",
+				security: [{ access: [] }],
 				responses: {
 					"204": { description: "Revoked" },
 					"404": { $ref: "#/components/responses/NotFound" },
