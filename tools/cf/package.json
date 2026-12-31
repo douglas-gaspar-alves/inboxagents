@@ -1,0 +1,10 @@
+{
+	"name": "inboxagents-cf",
+	"private": true,
+	"dependencies": {
+		"cf": "1.4.0"
+	},
+	"overrides": {
+		"ws": "8.23.4"
+	}
+}

@@ -1,0 +1,50 @@
+{
+	"name": "inboxagents",
+	"version": "0.3.0",
+	"description": "Provision an Access-protected email backend on Cloudflare Workers.",
+	"license": "MIT",
+	"repository": "github:douglas-gaspar-alves/inboxagents",
+	"bin": {
+		"inboxagents": "dist/cli/index.js"
+	},
+	"files": [
+		"dist/cli",
+		"dist/worker",
+		"migrations",
+		"CONTRIBUTING.md",
+		"ROADMAP.md",
+		"SECURITY.md",
+		"tools/cf/package.json",
+		"tools/cf/npm-shrinkwrap.json"
+	],
+	"type": "module",
+	"scripts": {
+		"dev": "cf dev",
+		"build": "npm run build:cli && cf build && node scripts/pack-worker.mjs",
+		"build:cli": "tsc -p cli/tsconfig.json",
+		"prepack": "npm run build",
+		"check": "npm run typecheck && vp lint && vp fmt --check",
+		"format": "vp fmt",
+		"test": "npm run build && node --test test-cli/*.test.mjs && vp test run",
+		"typecheck": "cf workers types && tsc && tsc -p cli/tsconfig.json --noEmit"
+	},
+	"devDependencies": {
+		"@cloudflare/oxlint-config": "0.4.0",
+		"@cloudflare/vite-plugin": "2.2.3",
+		"@cloudflare/vitest-plugin": "1.13.2",
+		"@types/node": "^22.0.0",
+		"cf": "1.4.0",
+		"typescript": "^7.0.2",
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
+		"vite-plus": "1.12.0",
+		"vitest": "5.1.2"
+	},
+	"overrides": {
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
+		"vitest": "5.1.2",
+		"ws": "8.23.4"
+	},
+	"engines": {
+		"node": "^22.23.0 || ^24.22.0 || ^26.12.0"
+	}
+}
