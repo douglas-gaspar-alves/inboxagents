@@ -1,6 +1,6 @@
 # Plano de implementação
 
-As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.4.0`. A criação de recursos remotos foi simulada nos testes.
+As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.6.0`. A criação de recursos remotos foi simulada nos testes.
 
 ## Fase 01 · Fundação
 
@@ -44,13 +44,38 @@ As tarefas marcadas abaixo têm código e cobertura local na versão experimenta
 - [x] IA-029 — Plano, status e retomada incluindo DNS, regra literal e catch-all.
 - [x] IA-030 — Testes locais de Worker, CLI simulado, conflitos e pacote isolado.
 
+## Fase 05 · Caixa postal
+
+- [x] IA-031 — Parse MIME assíncrono com `postal-mime`, leitura sob demanda e estado de falha sem perder o bruto.
+- [x] IA-032 — Corpo/cabeçalhos em JSON no KV, anexos em chaves separadas e metadados/preview no D1.
+- [x] IA-033 — Listagem paginada por pasta, remetente/destinatário, não lidas, favoritas e busca textual.
+- [x] IA-034 — Detalhe com cabeçalhos, endereços, corpo texto/HTML e metadados de anexos.
+- [x] IA-035 — Download do MIME bruto e de anexos com `no-store`, `nosniff` e CSP restritiva.
+- [x] IA-036 — Marcar como lida, favoritar, arquivar, restaurar e mover para a lixeira.
+- [x] IA-037 — Exclusão permanente coordenada de KV e D1.
+- [x] IA-038 — Autorização da API pela audiência do Access e pelo e-mail do administrador.
+- [x] IA-039 — Testes locais de parse, anexos, lazy parse, busca, flags e downloads.
+
+## Fase 06 · Envio transacional
+
+- [x] IA-040 — Remetente configurável (`--send-address`) e opt-out (`--no-email-sending`) no plano e no estado.
+- [x] IA-041 — Inspeção do Email Sending por preview/list/status, com bloqueio de conflitos de DNS/DMARC.
+- [x] IA-042 — Criação/reparo (`dns fix`) do domínio de envio com retomada pelo tag salvo.
+- [x] IA-043 — Binding `EMAIL` gerado no Build Output e restrito ao remetente configurado.
+- [x] IA-044 — `POST /send` com validação de destinatários, cabeçalhos permitidos, anexos e limite de 25 MiB.
+- [x] IA-045 — Registro em Sent, mapeamento de erros do provedor e idempotência por `Idempotency-Key`.
+- [x] IA-046 — `POST /messages/:id/reply` com assunto `Re:` e headers de threading.
+- [x] IA-047 — Testes locais de envio/resposta e testes simulados do instalador/pacote.
+
 ## Validação em uma conta de testes
 
 - [ ] Confirmar os contratos das APIs remotas, os escopos mínimos e a emissão do certificado.
 - [ ] Validar `GET /health` com o administrador e o bloqueio de uma segunda identidade.
 - [ ] Repetir `setup` sem novas alterações e observar uma sonda `infra.probe` na fila real.
 - [ ] Enviar uma mensagem de teste ao endereço principal e confirmar D1, KV e fila sem expor o conteúdo.
+- [ ] Ler a mensagem de teste pela API interna, baixar um anexo e responder por um destinatário verificado.
+- [ ] Confirmar em uma conta paga se o envio a destinatários externos cumpre SPF/DKIM/DMARC sem cair em spam.
 
 ## Próximas fases
 
-O recebimento bruto já está capturado. As próximas etapas incluem leitura e anexos da caixa postal, envio conforme os recursos disponíveis no plano da Cloudflare, API HTTP e MCP. A Fase 04 pode ativar MX/SPF/DKIM gerenciados na raiz quando não há conflito, mas não altera manualmente um SPF existente nem oferece um servidor SMTP.
+A caixa postal interna e o envio pelo binding do Worker já existem. As próximas etapas incluem uma API pública estável para agentes (credenciais próprias, webhooks/observabilidade conforme o desenho) e o MCP completo. Não há um servidor SMTP próprio: o envio externo por SMTP/REST da Cloudflare, quando for exposto, deve usar credenciais separadas e nunca as credenciais de administração da instalação.

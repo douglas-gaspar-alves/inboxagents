@@ -12,6 +12,9 @@ export interface State {
 	mailRule?: string;
 	mailCatchAll?: string;
 	mailEnabled?: boolean;
+	sendingTag?: string;
+	sendingEnabled?: boolean;
+	sendAddress?: string;
 }
 
 export function stateFile(t: Target) {
@@ -49,13 +52,24 @@ export function stateFile(t: Target) {
 					state.ids[key] = field(ids, key);
 				}
 			}
-			for (const key of ["build", "deployment", "dns", "mailRule", "mailCatchAll"] as const) {
+			for (const key of [
+				"build",
+				"deployment",
+				"dns",
+				"mailRule",
+				"mailCatchAll",
+				"sendingTag",
+				"sendAddress",
+			] as const) {
 				if (key in raw) {
 					state[key] = field(raw, key);
 				}
 			}
 			if (typeof raw.mailEnabled === "boolean") {
 				state.mailEnabled = raw.mailEnabled;
+			}
+			if (typeof raw.sendingEnabled === "boolean") {
+				state.sendingEnabled = raw.sendingEnabled;
 			}
 			return state;
 		},

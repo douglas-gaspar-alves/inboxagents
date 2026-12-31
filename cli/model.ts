@@ -76,10 +76,20 @@ export interface Target {
 	mailAddress: string;
 	catchAll: boolean;
 	emailRouting: boolean;
+	sendFrom: string;
+	emailSending: boolean;
 }
 
-export type TargetInput = Omit<Target, "mailDomain" | "mailAddress" | "catchAll" | "emailRouting"> &
-	Partial<Pick<Target, "mailDomain" | "mailAddress" | "catchAll" | "emailRouting">>;
+export type TargetInput = Omit<
+	Target,
+	"mailDomain" | "mailAddress" | "catchAll" | "emailRouting" | "sendFrom" | "emailSending"
+> &
+	Partial<
+		Pick<
+			Target,
+			"mailDomain" | "mailAddress" | "catchAll" | "emailRouting" | "sendFrom" | "emailSending"
+		>
+	>;
 
 function mailboxAddress(value: string): string {
 	const email = value.toLowerCase();
@@ -131,6 +141,18 @@ export function target(input: TargetInput): Target {
 			"O endereço da caixa precisa ficar no domínio de e-mail selecionado.",
 		);
 	}
+	const emailRouting = input.emailRouting ?? true;
+	const sendFrom = mailboxAddress(input.sendFrom ?? mailAddress);
+	if (domain(sendFrom.split("@")[1] ?? "") !== mailDomain) {
+		throw new Problem(
+			"SEND_ADDRESS",
+			"O remetente precisa ficar no domínio de e-mail selecionado.",
+		);
+	}
+	const emailSending = input.emailSending ?? emailRouting;
+	if (emailSending && !emailRouting) {
+		throw new Problem("EMAIL_SENDING", "O envio requer o Email Routing habilitado.");
+	}
 	if (!/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(input.name)) {
 		throw new Problem("NAME", "Use 2 a 48 caracteres: letras minúsculas, números e hifens.");
 	}
@@ -144,7 +166,9 @@ export function target(input: TargetInput): Target {
 		mailDomain,
 		mailAddress,
 		catchAll: input.catchAll ?? false,
-		emailRouting: input.emailRouting ?? true,
+		emailRouting,
+		sendFrom,
+		emailSending,
 	};
 }
 

@@ -33,7 +33,10 @@ await test("validation rejects hosts outside the selected zone and invalid ident
 		mailAddress: `inbox@${input.zone}`,
 		catchAll: false,
 		emailRouting: true,
+		sendFrom: `inbox@${input.zone}`,
+		emailSending: true,
 	});
+	assert.equal(target({ ...input, emailRouting: false }).emailSending, false);
 	assert.equal(
 		target({ ...input, mailAddress: "suporte@example.org" }).mailAddress,
 		"suporte@example.org",
@@ -58,6 +61,9 @@ await test("validation rejects hosts outside the selected zone and invalid ident
 		{ mailAddress: "inbox+tag@example.org" },
 		{ mailAddress: "*@example.org" },
 		{ mailAddress: "inbox@example.org,other@example.org" },
+		{ sendFrom: "noreply@other.example.org" },
+		{ sendFrom: "noreply+alerts@example.org" },
+		{ emailRouting: false, emailSending: true },
 	]) {
 		assert.throws(() => target({ ...input, ...change }));
 	}
@@ -88,7 +94,11 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 		plan.actions.map((s) => s.resource),
 		["db", "kv", "queue", "policy", "app", "worker"],
 	);
-	assert.deepEqual(plan.migrations, ["0001_foundation.sql", "0002_email_routing.sql"]);
+	assert.deepEqual(plan.migrations, [
+		"0001_foundation.sql",
+		"0002_email_routing.sql",
+		"0003_mailbox_sending.sql",
+	]);
 	assert.deepEqual(plan.email, {
 		enabled: true,
 		domain: input.zone,
@@ -100,6 +110,13 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 		subaddress: "create",
 		catchAllAction: "keep",
 		needsEnable: true,
+	});
+	assert.deepEqual(plan.sending, {
+		enabled: true,
+		domain: input.zone,
+		address: `inbox@${input.zone}`,
+		action: "create",
+		dnsStatus: "create",
 	});
 
 	const custom = await exec(
@@ -114,6 +131,8 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 			input.email,
 			"--mail-address",
 			"contato@example.org",
+			"--send-address",
+			"noreply@example.org",
 			"--catch-all",
 			"--json",
 		],
@@ -123,6 +142,7 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 	assert.equal(customPlan.email.address, "contato@example.org");
 	assert.equal(customPlan.email.catchAll, true);
 	assert.equal(customPlan.email.catchAllAction, "create");
+	assert.equal(customPlan.sending.address, "noreply@example.org");
 
 	const disabled = await exec(
 		process.execPath,
@@ -140,6 +160,25 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 		{ cwd, env: { PATH: process.env.PATH, HOME: cwd, XDG_CONFIG_HOME: cwd, CI: "1" } },
 	);
 	assert.equal(JSON.parse(disabled.stdout).email.enabled, false);
+	assert.equal(JSON.parse(disabled.stdout).sending.enabled, false);
+
+	const sendingDisabled = await exec(
+		process.execPath,
+		[
+			bin,
+			"plan",
+			"--offline",
+			"--domain",
+			input.zone,
+			"--allow-email",
+			input.email,
+			"--no-email-sending",
+			"--json",
+		],
+		{ cwd, env: { PATH: process.env.PATH, HOME: cwd, XDG_CONFIG_HOME: cwd, CI: "1" } },
+	);
+	assert.equal(JSON.parse(sendingDisabled.stdout).email.enabled, true);
+	assert.equal(JSON.parse(sendingDisabled.stdout).sending.enabled, false);
 });
 
 await test("ambiguous flags fail without applying or printing a supplied value", async () => {
@@ -148,6 +187,7 @@ await test("ambiguous flags fail without applying or printing a supplied value",
 		["deploy", "--offline"],
 		["setup", "--yes", "--domain", input.zone, "--allow-email", input.email],
 		["plan", "--email-routing", "--no-email-routing", "--domain", input.zone],
+		["plan", "--email-sending", "--no-email-sending", "--domain", input.zone],
 		["login", "--dry-run"],
 		["setup", "--unknown", "private-input"],
 	]) {

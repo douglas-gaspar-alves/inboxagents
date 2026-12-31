@@ -8,6 +8,7 @@ import {
 	verifyAccess,
 } from "./inspect.js";
 import { enableEmail, enableSubaddress, verifyEmail } from "./email.js";
+import { ensureSending, verifySending } from "./sending.js";
 import { field, names, object, Problem } from "./model.js";
 import type { Target } from "./model.js";
 import type { State } from "./state.js";
@@ -95,6 +96,9 @@ export async function apply(
 		state.mailEnabled = true;
 		await save(state);
 	}
+	if (t.emailSending) {
+		await ensureSending(cf, t, state, save);
+	}
 	if (current.deploy) {
 		await publish(cf, cwd, t, { db: ids.db, kv: ids.kv, aud }, async () => {
 			// Recheck after the dry run. Headless cf deploy can replace pre-existing records.
@@ -104,7 +108,8 @@ export async function apply(
 				ready.migrations.length ||
 				ready.email.needsEnable ||
 				ready.email.rule !== current.email.rule ||
-				ready.email.catchAllAction !== current.email.catchAllAction
+				ready.email.catchAllAction !== current.email.catchAllAction ||
+				(t.emailSending && ready.sending.action !== "keep")
 			) {
 				throw new Problem(
 					"STALE",
@@ -119,6 +124,8 @@ export async function apply(
 		}
 		ids.worker = worker;
 		state.build = current.build;
+		state.sendingEnabled = t.emailSending;
+		state.sendAddress = t.sendFrom;
 		delete state.deployment;
 		await save(state);
 	}
@@ -127,6 +134,12 @@ export async function apply(
 		state.mailRule = routes.ruleId;
 		state.mailCatchAll = routes.catchAllId;
 		state.mailEnabled = true;
+		await save(state);
+	}
+	if (t.emailSending) {
+		state.sendingTag = await verifySending(cf, t, state);
+		state.sendingEnabled = true;
+		state.sendAddress = t.sendFrom;
 		await save(state);
 	}
 	if (!state.deployment || !state.dns) {

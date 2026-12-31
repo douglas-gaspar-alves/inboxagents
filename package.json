@@ -1,6 +1,6 @@
 {
 	"name": "inboxagents",
-	"version": "0.4.0",
+	"version": "0.6.0",
 	"description": "Provision an Access-protected email backend on Cloudflare Workers.",
 	"license": "MIT",
 	"repository": "github:douglas-gaspar-alves/inboxagents",
@@ -27,6 +27,9 @@
 		"format": "vp fmt",
 		"test": "npm run build && node --test test-cli/*.test.mjs && vp test run",
 		"typecheck": "cf workers types && tsc && tsc -p cli/tsconfig.json --noEmit"
+	},
+	"dependencies": {
+		"postal-mime": "^4.3.1"
 	},
 	"devDependencies": {
 		"@cloudflare/oxlint-config": "0.4.0",

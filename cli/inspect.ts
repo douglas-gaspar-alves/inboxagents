@@ -3,6 +3,8 @@ import { list } from "./cloudflare.js";
 import type { Cloudflare } from "./cloudflare.js";
 import { inspectEmail, plannedEmail } from "./email.js";
 import type { EmailInspection } from "./email.js";
+import { inspectSending, plannedSending } from "./sending.js";
+import type { SendingInspection } from "./sending.js";
 import { names, field, object, rows, Problem, resources } from "./model.js";
 import type { Target, Resource, Row } from "./model.js";
 import type { State } from "./state.js";
@@ -167,6 +169,7 @@ export function plan(
 	pending: Array<string>,
 	build: string,
 	email?: EmailInspection,
+	sending?: SendingInspection,
 ) {
 	const ids = names(t);
 	const emailInspection = email ?? (t.emailRouting ? plannedEmail(t) : undefined);
@@ -195,9 +198,28 @@ export function plan(
 				catchAllAction: "keep" as const,
 				needsEnable: false,
 			};
+	const sendingInspection = sending ?? plannedSending(t);
+	const sendingSummary = t.emailSending
+		? {
+				enabled: true,
+				domain: t.mailDomain,
+				address: t.sendFrom,
+				action: sendingInspection.action,
+				dnsStatus: sendingInspection.dnsStatus ?? "create",
+			}
+		: {
+				enabled: false,
+				domain: t.mailDomain,
+				address: t.sendFrom,
+				action: "keep" as const,
+				dnsStatus: "keep" as const,
+			};
+	const bindingChanged =
+		(state.sendingEnabled ?? false) !== t.emailSending ||
+		(t.emailSending && state.sendAddress !== t.sendFrom);
 	const emailDeploy = emailSummary.rule !== "keep" || emailSummary.catchAllAction !== "keep";
 	const emailChanged = emailDeploy || emailSummary.subaddress !== "keep";
-	const deploy = !state.ids.worker || state.build !== build || emailDeploy;
+	const deploy = !state.ids.worker || state.build !== build || emailDeploy || bindingChanged;
 	const confirmDomain = Boolean(state.ids.worker && (!state.dns || !state.deployment));
 	const actions = resources.map((key) => ({
 		resource: key,
@@ -213,11 +235,14 @@ export function plan(
 		https: `https://${t.host}/health`,
 		access: t.email,
 		email: emailSummary,
+		sending: sendingSummary,
 		changed:
 			pending.length > 0 ||
 			actions.some((step) => step.action !== "keep") ||
 			emailSummary.needsEnable ||
-			emailChanged,
+			emailChanged ||
+			sendingSummary.action !== "keep" ||
+			bindingChanged,
 	};
 }
 
@@ -265,6 +290,7 @@ export async function inspect(cf: Cloudflare, t: Target, state: State) {
 	}
 	await verifyAccess(cf, t, state);
 	const email = t.emailRouting ? await inspectEmail(cf, t, state) : undefined;
+	const sending = t.emailSending ? await inspectSending(cf, t, state) : undefined;
 	const pending = await pendingMigrations(cf, t, state.ids.db);
-	return plan(t, state, pending, build, email);
+	return plan(t, state, pending, build, email, sending);
 }

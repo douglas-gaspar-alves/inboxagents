@@ -17,6 +17,8 @@ const target = {
 	mailAddress: "inbox@example.org",
 	catchAll: false,
 	emailRouting: true,
+	sendFrom: "inbox@example.org",
+	emailSending: true,
 };
 const id = (digit) => digit.repeat(32);
 const dnsRecord = { id: id("9"), name: target.host, proxied: true };
@@ -58,6 +60,10 @@ class FakeCloudflare {
 	deployment = "initial";
 	settingsEnabled = false;
 	subaddressEnabled = false;
+	sendingRows = [];
+	sendingStatus = "unconfigured";
+	sendingErrors = [];
+	sendingPreviewErrors = [];
 	mailRecords = [];
 	dkimRecords = [];
 	rules = [];
@@ -110,11 +116,47 @@ class FakeCloudflare {
 			assert.equal(option("zone"), target.zoneId);
 			return this.catchAll;
 		}
+		if (command === "email-sending subdomains list") {
+			assert.equal(option("zone"), target.zoneId);
+			return this.sendingRows;
+		}
+		if (command.startsWith("email-sending subdomains dns status ")) {
+			assert.equal(option("zone"), target.zoneId);
+			assert.ok(command.endsWith(id("c")));
+			return { status: this.sendingStatus, errors: this.sendingErrors, records: [] };
+		}
+		if (command === "email-sending subdomains preview") {
+			assert.equal(option("zone"), target.zoneId);
+			assert.equal(option("name"), target.mailDomain);
+			return { errors: this.sendingPreviewErrors, records: [] };
+		}
+		if (command === "email-sending subdomains create") {
+			assert.equal(option("zone"), target.zoneId);
+			assert.equal(option("name"), target.mailDomain);
+			if (this.fail === "email-sending") {
+				throw new Error("interrupted");
+			}
+			this.writes.push("email-sending subdomains create");
+			const row = {
+				name: target.mailDomain,
+				tag: id("c"),
+				enabled: true,
+				return_path_domain: `cf-bounce.${target.mailDomain}`,
+			};
+			this.sendingRows = [row];
+			this.sendingStatus = this.sendingDelayed ? "unconfigured" : "ready";
+			this.sendingErrors = this.sendingDelayed ? [{ code: "mx.missing" }] : [];
+			return row;
+		}
 		if (command.startsWith("d1 query ")) {
 			assert.match(option("sql"), /^SELECT /);
 			const names = option("sql").includes("sqlite_master")
 				? [{ name: "d1_migrations" }]
-				: [{ name: "0001_foundation.sql" }, { name: "0002_email_routing.sql" }];
+				: [
+						{ name: "0001_foundation.sql" },
+						{ name: "0002_email_routing.sql" },
+						{ name: "0003_mailbox_sending.sql" },
+					];
 			return [{ success: true, results: this.migrated ? names : [] }];
 		}
 		if (command === "workers deployments list") {
@@ -165,6 +207,21 @@ class FakeCloudflare {
 			}
 			return "";
 		}
+		if (args[0] === "email-sending") {
+			assert.deepEqual(args, [
+				"email-sending",
+				"subdomains",
+				"dns",
+				"fix",
+				id("c"),
+				"--zone",
+				target.zoneId,
+			]);
+			this.writes.push("email-sending subdomains dns fix");
+			this.sendingStatus = "ready";
+			this.sendingErrors = [];
+			return "";
+		}
 		if (args[0] === "email-routing") {
 			if (args[1] === "settings") {
 				assert.deepEqual(args, [
@@ -206,6 +263,10 @@ class FakeCloudflare {
 		this.writes.push("deploy");
 		this.tables.workers = [{ name: target.name, id: id("8") }];
 		this.records = this.delayed ? [] : [dnsRecord];
+		if (target.emailSending) {
+			assert.equal(this.sendingRows.length, 1);
+			assert.equal(this.sendingStatus, "ready");
+		}
 		if (target.emailRouting) {
 			assert.equal(this.settingsEnabled, true);
 			if (!this.emailDelayed) {
@@ -253,8 +314,16 @@ await test("provisions the reviewed resources, protects the origin before deploy
 		`${app} create`,
 		"email-routing enable",
 		"email-routing settings edit",
+		"email-sending subdomains create",
 		"deploy",
 	]);
+	assert.deepEqual(plan.sending, {
+		enabled: true,
+		domain: target.mailDomain,
+		address: target.sendFrom,
+		action: "create",
+		dnsStatus: "create",
+	});
 	assert.deepEqual(plan.email, {
 		enabled: true,
 		domain: target.mailDomain,
@@ -284,7 +353,16 @@ await test("provisions the reviewed resources, protects the origin before deploy
 	assert.equal(config.env.MAIL_DOMAIN.value, target.mailDomain);
 	assert.equal(config.env.MAIL_ADDRESS.value, target.mailAddress);
 	assert.equal(config.env.MAIL_CATCH_ALL.value, "false");
+	assert.deepEqual(config.env.EMAIL, {
+		type: "send-email",
+		allowedSenderAddresses: [target.sendFrom],
+	});
+	assert.equal(config.env.MAIL_FROM.value, target.sendFrom);
+	assert.equal(config.env.EMAIL_SENDING.value, "true");
+	assert.equal(config.env.ADMIN_EMAIL.value, target.email);
 	assert.equal(state.mailRule, id("a"));
+	assert.equal(state.sendingTag, id("c"));
+	assert.equal(state.sendAddress, target.sendFrom);
 	cf.writes.length = 0;
 	await run();
 	assert.deepEqual(cf.writes, []);
@@ -376,9 +454,67 @@ await test("catch-all is explicit and can be turned off by the managed Worker co
 	}
 });
 
+await test("sending DNS conflicts are detected before any write", async (t) => {
+	const { cf, run } = await fixture(t);
+	cf.sendingPreviewErrors = [{ code: "mx.foreign" }];
+	await assert.rejects(run(), { code: "CONFLICT" });
+	assert.deepEqual(cf.writes, []);
+});
+
+await test("delayed sending DNS blocks the deploy until it is ready", async (t) => {
+	const { cf, run, state } = await fixture(t);
+	cf.sendingDelayed = true;
+	await assert.rejects(run(), { code: "STALE" });
+	assert.equal(cf.writes.includes("deploy"), false);
+	assert.equal(state.sendingTag, id("c"));
+	cf.sendingDelayed = false;
+	cf.sendingStatus = "ready";
+	cf.sendingErrors = [];
+	await run();
+	assert.equal(cf.writes.filter((action) => action === "deploy").length, 1);
+});
+
+await test("missing sending DNS is repaired without redeploying the Worker", async (t) => {
+	const { cf, run } = await fixture(t);
+	await run();
+	cf.writes.length = 0;
+	cf.sendingStatus = "unconfigured";
+	cf.sendingErrors = [{ code: "mx.missing" }];
+	await run();
+	assert.deepEqual(cf.writes, ["email-sending subdomains dns fix"]);
+});
+
+await test("email sending can be omitted while routing remains enabled", async (t) => {
+	const { cf, cwd, run } = await fixture(t);
+	target.emailSending = false;
+	try {
+		assert.equal((await inspect(cf, target, { ids: {} })).sending.enabled, false);
+		await run();
+		assert.deepEqual(cf.writes, [
+			"d1 create",
+			"migrate",
+			"kv namespaces create",
+			"queues create",
+			`${policy} create`,
+			`${app} create`,
+			"email-routing enable",
+			"email-routing settings edit",
+			"deploy",
+		]);
+		const config = JSON.parse(
+			await readFile(join(cwd, ".cloudflare/output/v1/workers/default/worker.config.json"), "utf8"),
+		);
+		assert.equal(config.env.EMAIL, undefined);
+		assert.equal(config.env.EMAIL_SENDING.value, "false");
+	} finally {
+		target.emailSending = true;
+	}
+});
+
 await test("email routing can be omitted for a legacy infrastructure-only installation", async (t) => {
 	const { cf, cwd, run } = await fixture(t);
 	target.emailRouting = false;
+	target.emailSending = false;
 	try {
 		assert.equal((await inspect(cf, target, { ids: {} })).email.enabled, false);
 		await run();
@@ -398,8 +534,10 @@ await test("email routing can be omitted for a legacy infrastructure-only instal
 			config.triggers.some((trigger) => trigger.type === "email"),
 			false,
 		);
+		assert.equal(config.env.EMAIL, undefined);
 	} finally {
 		target.emailRouting = true;
+		target.emailSending = true;
 	}
 });
 

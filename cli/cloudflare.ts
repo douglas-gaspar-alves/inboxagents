@@ -99,6 +99,7 @@ const scopes = [
 	"queues:write",
 	"access:write",
 	"email_routing:write",
+	"email_sending:write",
 ];
 
 export async function identity(cf: Cloudflare) {

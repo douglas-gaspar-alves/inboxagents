@@ -3,11 +3,11 @@
 [![CI](https://github.com/douglas-gaspar-alves/inboxagents/actions/workflows/ci.yml/badge.svg)](https://github.com/douglas-gaspar-alves/inboxagents/actions/workflows/ci.yml)
 [![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-blue)](LICENSE)
 
-CLI em TypeScript para instalar a infraestrutura de um backend de e-mail na Cloudflare. O projeto usa um Worker com domínio HTTPS protegido por Cloudflare Access, banco D1, Workers KV, uma fila de eventos e Email Routing para o Worker. Todo o processamento remoto roda na Cloudflare.
+CLI em TypeScript para instalar a infraestrutura de um backend de e-mail na Cloudflare. O projeto usa um Worker com domínio HTTPS protegido por Cloudflare Access, banco D1, Workers KV, uma fila de eventos, Email Routing de entrada e Email Sending pelo binding do Worker. Todo o processamento remoto roda na Cloudflare.
 
-**Versão 0.4.0 · experimental.** As fases 1 a 4 cobrem o instalador, o provisionamento e o roteamento de entrada. O Worker expõe `GET /health`, recebe mensagens no endereço configurado, guarda o MIME bruto no KV, registra os metadados no D1 e indexa o recebimento pela fila. A leitura/anexos da caixa postal, o envio SMTP, a API de e-mail e o MCP fazem parte das próximas fases.
+**Versão 0.6.0 · experimental.** As fases 1 a 6 cobrem o instalador, o provisionamento, o roteamento de entrada, a caixa postal e o envio transacional. O Worker expõe `GET /health`, uma API interna de leitura/organização das mensagens e endpoints de envio/resposta. A API pública para agentes, o MCP completo e o SMTP externo ainda são fases seguintes.
 
-Veja as [30 tarefas implementadas e o que falta validar](ROADMAP.md). Para contribuir, leia o [guia de contribuição](CONTRIBUTING.md).
+Veja as [47 tarefas implementadas e o que falta validar](ROADMAP.md). Para contribuir, leia o [guia de contribuição](CONTRIBUTING.md).
 
 ## Testar sem uma conta
 
@@ -27,10 +27,10 @@ Para disponibilizar o comando `inboxagents` no terminal durante o desenvolviment
 
 ### Instalar em outra máquina
 
-Depois do build, `npm pack` gera `inboxagents-0.4.0.tgz`. Copie o arquivo para o agente de destino, com Node.js e npm disponíveis, e execute:
+Depois do build, `npm pack` gera `inboxagents-0.6.0.tgz`. Copie o arquivo para o agente de destino, com Node.js e npm disponíveis, e execute:
 
 ```bash
-npm install -g ./inboxagents-0.4.0.tgz
+npm install -g ./inboxagents-0.6.0.tgz
 inboxagents install-cf
 inboxagents plan --offline --domain example.org --allow-email admin@example.org --json
 ```
@@ -39,9 +39,11 @@ No pacote, o primeiro comando conectado também prepara o `cf` automaticamente. 
 
 ## Instalar em uma conta Cloudflare
 
-Você precisará de uma zona ativa, um subdomínio HTTPS livre, [Zero Trust configurado](https://developers.cloudflare.com/cloudflare-one/setup/) e uma forma de login no Access para o e-mail escolhido. Use primeiro um domínio de testes. A validação automatizada da versão 0.4.0 usa simulação das operações remotas.
+Você precisará de uma zona ativa, um subdomínio HTTPS livre, [Zero Trust configurado](https://developers.cloudflare.com/cloudflare-one/setup/) e uma forma de login no Access para o e-mail escolhido. Use primeiro um domínio de testes. A validação automatizada da versão 0.6.0 usa simulação das operações remotas.
 
 Na Fase 04, o Email Routing é configurado no domínio raiz da zona. O endereço principal padrão é `inbox@<zona>`; altere com `--mail-address`. O plano confere MX, SPF e DKIM e para diante de registros ou regras de outro provedor ou Worker, sem substituí-los. Um SPF existente precisa ser combinado manualmente para incluir `include:_spf.mx.cloudflare.net`. Para manter apenas a infraestrutura das fases anteriores, use `--no-email-routing`.
+
+Na Fase 06, com o roteamento ligado, o domínio raiz também é onboardado no Email Sending por padrão. Isso cria os registros em `cf-bounce.<domínio>` e o DKIM `cf-bounce._domainkey`; se não houver DMARC, a Cloudflare acrescenta `_dmarc.<domínio>` com `p=reject`. Um DMARC existente é mantido. Conflitos de MX/SPF/DKIM/DMARC bloqueiam o plano. Para não ativar o envio, use `--no-email-sending`; para trocar o remetente permitido, use `--send-address`.
 
 ```bash
 inboxagents doctor
@@ -77,31 +79,48 @@ Para receber também os endereços não listados no domínio raiz, adicione `--c
 | `--mail-address ENDEREÇO`   | Endereço principal recebido pelo Worker. O padrão é `inbox@<domínio>`.                                     |
 | `--catch-all`               | Rota `*@<domínio raiz>` para o Worker; exige revisão explícita do plano.                                   |
 | `--no-email-routing`        | Pula MX/SPF/DKIM, regras de e-mail e o trigger de entrada nesta instalação.                                |
+| `--send-address ENDEREÇO`   | Único remetente permitido no binding de envio. O padrão é o endereço da caixa principal.                   |
+| `--no-email-sending`        | Não onborda o domínio de envio e remove o binding `EMAIL` do Worker nesta instalação.                      |
 
 ## O que o instalador cria
 
 | Recurso padrão       | Finalidade                                                                       |
 | -------------------- | -------------------------------------------------------------------------------- |
-| `inboxagents-db`     | D1 com versão do esquema e recibos de eventos sem duplicação por ID.             |
-| `inboxagents-mail`   | Namespace KV, reservado para o armazenamento de mensagens.                       |
+| `inboxagents-db`     | D1 com metadados, busca, flags da caixa postal e registros de envio.             |
+| `inboxagents-mail`   | Namespace KV para MIME bruto, corpo analisado e anexos.                          |
 | `inboxagents-events` | Queue ligada ao Worker como produtor e consumidor.                               |
 | `inboxagents-admin`  | Política reutilizável do Access com um único endereço autorizado.                |
 | `inboxagents-access` | Aplicação self-hosted do Access para o hostname escolhido.                       |
 | `inboxagents`        | Worker com domínio personalizado e certificado HTTPS gerenciado pela Cloudflare. |
 | Email Routing        | Registros MX/SPF/DKIM gerenciados e regra literal para o endereço principal.     |
 | Catch-all (opcional) | Regra `*@<domínio>` para o Worker, somente com `--catch-all`.                    |
+| Email Sending        | Domínio de envio onboardado e binding `EMAIL` restrito ao remetente configurado. |
 
 O instalador verifica a política antes de publicar. Os endereços `workers.dev` e as URLs de preview ficam desativados. O Worker confere o hostname e a audiência informada pelo [contexto nativo do Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/).
 
-O handler de entrada aceita somente o endereço principal, suas variações com `+detalhe` e — se o catch-all estiver ligado — endereços do domínio configurado. Mensagens de até 25 MiB são guardadas uma única vez por destinatário+Message-ID: o MIME bruto fica no KV e remetente, assunto, tamanho e estado ficam no D1. A fila recebe apenas o identificador interno; o consumidor marca a mensagem como indexada. Conteúdo e endereços não são registrados em log. Ainda não há leitura, anexos, busca ou resposta pela caixa postal.
+O handler de entrada aceita somente o endereço principal, suas variações com `+detalhe` e — se o catch-all estiver ligado — endereços do domínio configurado. Mensagens de até 25 MiB são guardadas uma única vez por destinatário+Message-ID. A fila analisa o MIME com `postal-mime`: o corpo e os cabeçalhos ficam em JSON no KV, cada anexo em uma chave separada e remetente, assunto, preview, tamanhos e flags ficam no D1. Uma mensagem ainda não analisada também é lida sob demanda. Conteúdo e endereços não são registrados em log.
 
-Para verificar a instalação, abra `https://inbox.example.org/health` no seu domínio e autentique-se pelo Access. Com o banco migrado, KV disponível e a fila configurada, a resposta é `{"status":"ok","schema":2}`. O teste anônimo do `status` distingue login (`access-login`), acesso negado (`denied`) e certificado ou resposta ainda sem confirmação (`pending`). Uma resposta HTTP de sucesso sem autenticação é tratada como erro.
+A API interna da caixa postal exige audiência do Access e o e-mail do administrador configurado:
+
+- `GET /messages?folder=inbox|sent|archive|trash|all&q=&unread=&starred=&recipient=&limit=&offset=`
+- `GET /messages/:id`, `PATCH /messages/:id` com `read`, `starred`, `archived` ou `deleted`
+- `DELETE /messages/:id` para lixeira e `?permanent=true` para apagar D1+KV
+- `GET /messages/:id/raw` e `GET /messages/:id/attachments/:index`
+
+Para enviar e responder:
+
+- `POST /send` com `to`/`cc`/`bcc` (máx. 50), `subject`, `text` e/ou `html`, `headers` permitidos ou `X-*`, anexos em base64 (máx. 32) e `Idempotency-Key` opcional. O total é limitado a 25 MiB; se só um formato de corpo vier, o outro é gerado de forma simples.
+- `POST /messages/:id/reply` para uma mensagem recebida, com `In-Reply-To` e `References` quando disponíveis.
+
+O remetente é restrito no binding ao endereço configurado. No plano gratuito, a Cloudflare só aceita destinatários verificados; no pago com domínio onboardado, aceita destinatários externos conforme cotas, reputação e supressões. Os erros do provedor são mapeados por código, sem ecoar o corpo da mensagem. Toda tentativa registrada fica como mensagem enviada na pasta Sent.
+
+Para verificar a instalação, abra `https://inbox.example.org/health` no seu domínio e autentique-se pelo Access. Com o banco migrado, KV disponível e a fila configurada, a resposta é `{"status":"ok","schema":3}`. O teste anônimo do `status` distingue login (`access-login`), acesso negado (`denied`) e certificado ou resposta ainda sem confirmação (`pending`). Uma resposta HTTP de sucesso sem autenticação é tratada como erro.
 
 ### Permissões e custos
 
-O instalador precisa listar contas e zonas, ler DNS e administrar Workers, rotas, D1, KV, Queues, aplicações/políticas do Access e o Email Routing da zona. Restrinja as permissões à conta e à zona de destino. Alguns métodos de autenticação não informam os escopos. Uma simulação bem-sucedida não garante permissão de escrita.
+O instalador precisa listar contas e zonas, ler DNS e administrar Workers, rotas, D1, KV, Queues, aplicações/políticas do Access, o Email Routing e o Email Sending da zona. Restrinja as permissões à conta e à zona de destino. Alguns métodos de autenticação não informam os escopos. Uma simulação bem-sucedida não garante permissão de escrita.
 
-Os recursos escolhidos têm opções gratuitas. A CLI não contrata planos nem faz upgrades; aplicam-se as cotas e tarifas da sua conta. Uma conta com cobrança por uso pode gerar custos. O Email Routing aceita mensagens de até 25 MiB e tem limites próprios de regras e destinatários. Consulte os limites de [Workers](https://developers.cloudflare.com/workers/platform/limits/), [D1](https://developers.cloudflare.com/d1/platform/limits/), [KV](https://developers.cloudflare.com/kv/platform/limits/), [Queues](https://developers.cloudflare.com/queues/platform/pricing/) e [Email Routing](https://developers.cloudflare.com/email-service/platform/limits/).
+Os recursos escolhidos têm opções gratuitas. A CLI não contrata planos nem faz upgrades; aplicam-se as cotas e tarifas da sua conta. Uma conta com cobrança por uso pode gerar custos. O envio tem cotas diárias, limites de taxa, supressões e reputação; envios a destinatários verificados não contam para a cota diária, mas continuam sujeitos às regras do plano. Consulte os limites de [Workers](https://developers.cloudflare.com/workers/platform/limits/), [D1](https://developers.cloudflare.com/d1/platform/limits/), [KV](https://developers.cloudflare.com/kv/platform/limits/), [Queues](https://developers.cloudflare.com/queues/platform/pricing/) e [Email Service](https://developers.cloudflare.com/email-service/platform/limits/).
 
 ### Retomada
 
@@ -109,7 +128,7 @@ O estado fica em `~/.inboxagents/<conta>/<nome>.json`. Para usar outro diretóri
 
 Depois de uma interrupção, revise `plan` e execute novamente `setup` com os mesmos parâmetros. O instalador reaproveita os recursos confirmados e consulta o histórico D1. Conflitos de nomes, DNS, política de acesso ou versão externa bloqueiam o processo. Se uma criação foi aceita antes de salvar o ID, confira o recurso no painel antes de tentar novamente. Em caso de arquivo `.lock` residual, confirme que não há outro processo ativo antes de removê-lo. A remoção automática de recursos e a reversão de migrations ainda não estão disponíveis.
 
-Se o Worker for publicado antes da propagação do registro, o comando retorna `DNS_PENDING`. Aguarde a propagação e repita `setup` para confirmar o registro sem republicar o mesmo build. Se uma regra de e-mail ainda não estiver visível após o deploy, o código `EMAIL_PENDING` pede a mesma repetição; nesse caso o instalador pode republicar o mesmo build somente para reconciliar a regra declarativa.
+Se o Worker for publicado antes da propagação do registro, o comando retorna `DNS_PENDING`. Aguarde a propagação e repita `setup` para confirmar o registro sem republicar o mesmo build. Se uma regra de e-mail ainda não estiver visível após o deploy, o código `EMAIL_PENDING` pede a mesma repetição; nesse caso o instalador pode republicar o mesmo build somente para reconciliar a regra declarativa. Para o domínio de envio, `SENDING_PENDING` (após o deploy) ou uma revisão `STALE` (antes do deploy) pedem a mesma repetição depois que o status de DNS ficar pronto.
 
 ## Desenvolvimento
 

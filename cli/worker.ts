@@ -46,7 +46,11 @@ export async function stage(cwd: string, t: Target, bindings?: Bindings) {
 		object(env.EVENTS).type !== "queue" ||
 		object(env.MAIL_DOMAIN).type !== "text" ||
 		object(env.MAIL_ADDRESS).type !== "text" ||
-		object(env.MAIL_CATCH_ALL).type !== "text"
+		object(env.MAIL_CATCH_ALL).type !== "text" ||
+		object(env.MAIL_FROM).type !== "text" ||
+		object(env.EMAIL_SENDING).type !== "text" ||
+		object(env.ADMIN_EMAIL).type !== "text" ||
+		(t.emailSending && (!env.EMAIL || object(env.EMAIL).type !== "send-email"))
 	) {
 		throw new Problem("BUILD", "Configuração de implantação incompatível.");
 	}
@@ -60,6 +64,14 @@ export async function stage(cwd: string, t: Target, bindings?: Bindings) {
 	object(env.MAIL_DOMAIN).value = t.mailDomain;
 	object(env.MAIL_ADDRESS).value = t.mailAddress;
 	object(env.MAIL_CATCH_ALL).value = String(t.emailRouting && t.catchAll);
+	object(env.MAIL_FROM).value = t.sendFrom;
+	object(env.EMAIL_SENDING).value = String(t.emailSending);
+	object(env.ADMIN_EMAIL).value = t.email;
+	if (t.emailSending) {
+		object(env.EMAIL).allowedSenderAddresses = [t.sendFrom];
+	} else {
+		delete env.EMAIL;
+	}
 	if (t.emailRouting) {
 		emailTrigger.addresses = [t.mailAddress, ...(t.catchAll ? [`*@${t.mailDomain}`] : [])];
 	} else {
