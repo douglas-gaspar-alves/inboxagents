@@ -98,6 +98,7 @@ await test("the installed cf can preview a fresh deployment with no credentials 
 		"0001_foundation.sql",
 		"0002_email_routing.sql",
 		"0003_mailbox_sending.sql",
+		"0004_api_tokens.sql",
 	]);
 	assert.deepEqual(plan.email, {
 		enabled: true,

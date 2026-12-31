@@ -5,9 +5,9 @@
 
 CLI em TypeScript para instalar a infraestrutura de um backend de e-mail na Cloudflare. O projeto usa um Worker com domínio HTTPS protegido por Cloudflare Access, banco D1, Workers KV, uma fila de eventos, Email Routing de entrada e Email Sending pelo binding do Worker. Todo o processamento remoto roda na Cloudflare.
 
-**Versão 0.6.0 · experimental.** As fases 1 a 6 cobrem o instalador, o provisionamento, o roteamento de entrada, a caixa postal e o envio transacional. O Worker expõe `GET /health`, uma API interna de leitura/organização das mensagens e endpoints de envio/resposta. A API pública para agentes, o MCP completo e o SMTP externo ainda são fases seguintes.
+**Versão 0.8.0 · experimental.** As fases 1 a 8 cobrem o instalador, o provisionamento, o roteamento de entrada, a caixa postal, o envio transacional, a API versionada com tokens e o servidor MCP. O Worker expõe `GET /health`, a API `/v1` de leitura/organização/envio e o endpoint MCP `/mcp` para agentes de IA. Um servidor SMTP próprio continua fora do escopo.
 
-Veja as [47 tarefas implementadas e o que falta validar](ROADMAP.md). Para contribuir, leia o [guia de contribuição](CONTRIBUTING.md).
+Veja as [63 tarefas implementadas e o que falta validar](ROADMAP.md). Para contribuir, leia o [guia de contribuição](CONTRIBUTING.md).
 
 ## Testar sem uma conta
 
@@ -27,10 +27,10 @@ Para disponibilizar o comando `inboxagents` no terminal durante o desenvolviment
 
 ### Instalar em outra máquina
 
-Depois do build, `npm pack` gera `inboxagents-0.6.0.tgz`. Copie o arquivo para o agente de destino, com Node.js e npm disponíveis, e execute:
+Depois do build, `npm pack` gera `inboxagents-0.8.0.tgz`. Copie o arquivo para o agente de destino, com Node.js e npm disponíveis, e execute:
 
 ```bash
-npm install -g ./inboxagents-0.6.0.tgz
+npm install -g ./inboxagents-0.8.0.tgz
 inboxagents install-cf
 inboxagents plan --offline --domain example.org --allow-email admin@example.org --json
 ```
@@ -39,7 +39,7 @@ No pacote, o primeiro comando conectado também prepara o `cf` automaticamente. 
 
 ## Instalar em uma conta Cloudflare
 
-Você precisará de uma zona ativa, um subdomínio HTTPS livre, [Zero Trust configurado](https://developers.cloudflare.com/cloudflare-one/setup/) e uma forma de login no Access para o e-mail escolhido. Use primeiro um domínio de testes. A validação automatizada da versão 0.6.0 usa simulação das operações remotas.
+Você precisará de uma zona ativa, um subdomínio HTTPS livre, [Zero Trust configurado](https://developers.cloudflare.com/cloudflare-one/setup/) e uma forma de login no Access para o e-mail escolhido. Use primeiro um domínio de testes. A validação automatizada da versão 0.8.0 usa simulação das operações remotas.
 
 Na Fase 04, o Email Routing é configurado no domínio raiz da zona. O endereço principal padrão é `inbox@<zona>`; altere com `--mail-address`. O plano confere MX, SPF e DKIM e para diante de registros ou regras de outro provedor ou Worker, sem substituí-los. Um SPF existente precisa ser combinado manualmente para incluir `include:_spf.mx.cloudflare.net`. Para manter apenas a infraestrutura das fases anteriores, use `--no-email-routing`.
 
@@ -100,21 +100,42 @@ O instalador verifica a política antes de publicar. Os endereços `workers.dev`
 
 O handler de entrada aceita somente o endereço principal, suas variações com `+detalhe` e — se o catch-all estiver ligado — endereços do domínio configurado. Mensagens de até 25 MiB são guardadas uma única vez por destinatário+Message-ID. A fila analisa o MIME com `postal-mime`: o corpo e os cabeçalhos ficam em JSON no KV, cada anexo em uma chave separada e remetente, assunto, preview, tamanhos e flags ficam no D1. Uma mensagem ainda não analisada também é lida sob demanda. Conteúdo e endereços não são registrados em log.
 
-A API interna da caixa postal exige audiência do Access e o e-mail do administrador configurado:
+A API versionada (`/v1`, com os caminhos antigos mantidos por compatibilidade) aceita duas credenciais: Cloudflare Access como administrador configurado ou um token Bearer com escopos `mailbox:read`, `mailbox:write` e/ou `send`. Tokens são `ia_...`, ficam apenas com hash SHA-256 no D1 e são mostrados uma única vez na criação.
 
-- `GET /messages?folder=inbox|sent|archive|trash|all&q=&unread=&starred=&recipient=&limit=&offset=`
-- `GET /messages/:id`, `PATCH /messages/:id` com `read`, `starred`, `archived` ou `deleted`
-- `DELETE /messages/:id` para lixeira e `?permanent=true` para apagar D1+KV
-- `GET /messages/:id/raw` e `GET /messages/:id/attachments/:index`
+- `GET /v1/messages?folder=inbox|sent|archive|trash|all&q=&unread=&starred=&recipient=&limit=&offset=` (`mailbox:read`)
+- `GET /v1/messages/:id`, `GET /v1/messages/:id/raw`, `GET /v1/messages/:id/attachments/:index` (`mailbox:read`)
+- `PATCH /v1/messages/:id` com `read`, `starred`, `archived` ou `deleted`; `DELETE` para lixeira e `?permanent=true` para apagar D1+KV (`mailbox:write`)
+- `POST /v1/tokens`, `GET /v1/tokens`, `DELETE /v1/tokens/:id` — somente Access administrador; revogação não apaga o registro
+- `GET /v1/openapi.json` — documento OpenAPI 3.1 (`mailbox:read` para tokens)
+
+```bash
+curl https://inbox.example.org/v1/messages \
+  -H "Authorization: Bearer ia_EXEMPLO"
+```
 
 Para enviar e responder:
 
-- `POST /send` com `to`/`cc`/`bcc` (máx. 50), `subject`, `text` e/ou `html`, `headers` permitidos ou `X-*`, anexos em base64 (máx. 32) e `Idempotency-Key` opcional. O total é limitado a 25 MiB; se só um formato de corpo vier, o outro é gerado de forma simples.
-- `POST /messages/:id/reply` para uma mensagem recebida, com `In-Reply-To` e `References` quando disponíveis.
+- `POST /v1/send` com `to`/`cc`/`bcc` (máx. 50), `subject`, `text` e/ou `html`, `headers` permitidos ou `X-*`, anexos em base64 (máx. 32) e `Idempotency-Key` opcional. O total é limitado a 25 MiB; se só um formato de corpo vier, o outro é gerado de forma simples. (`send`)
+- `POST /v1/messages/:id/reply` para uma mensagem recebida, com `In-Reply-To` e `References` quando disponíveis. (`send` + `mailbox:read`)
 
 O remetente é restrito no binding ao endereço configurado. No plano gratuito, a Cloudflare só aceita destinatários verificados; no pago com domínio onboardado, aceita destinatários externos conforme cotas, reputação e supressões. Os erros do provedor são mapeados por código, sem ecoar o corpo da mensagem. Toda tentativa registrada fica como mensagem enviada na pasta Sent.
 
-Para verificar a instalação, abra `https://inbox.example.org/health` no seu domínio e autentique-se pelo Access. Com o banco migrado, KV disponível e a fila configurada, a resposta é `{"status":"ok","schema":3}`. O teste anônimo do `status` distingue login (`access-login`), acesso negado (`denied`) e certificado ou resposta ainda sem confirmação (`pending`). Uma resposta HTTP de sucesso sem autenticação é tratada como erro.
+### MCP para agentes
+
+`POST /mcp` (alias `/v1/mcp`) é um servidor MCP stateless em Streamable HTTP: responde `initialize`, `ping`, `tools/list` e `tools/call` em JSON, sem sessão e sem stream SSE (`GET`/`DELETE` retornam 405). As ferramentas são filtradas pelos escopos do token: `health`, `list_messages`, `get_message`, `get_raw_message`, `get_attachment`, `update_message`, `delete_message`, `send_email` e `reply_to_message`.
+
+```json
+{
+	"mcpServers": {
+		"inboxagents": {
+			"url": "https://inbox.example.org/mcp",
+			"headers": { "Authorization": "Bearer ia_EXEMPLO" }
+		}
+	}
+}
+```
+
+Para verificar a instalação, abra `https://inbox.example.org/health` no seu domínio e autentique-se pelo Access. Com o banco migrado, KV disponível e a fila configurada, a resposta é `{"status":"ok","schema":4}`. O teste anônimo do `status` distingue login (`access-login`), acesso negado (`denied`) e certificado ou resposta ainda sem confirmação (`pending`). Uma resposta HTTP de sucesso sem autenticação é tratada como erro.
 
 ### Permissões e custos
 

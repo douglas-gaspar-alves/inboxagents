@@ -1,6 +1,6 @@
 # Plano de implementação
 
-As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.6.0`. A criação de recursos remotos foi simulada nos testes.
+As tarefas marcadas abaixo têm código e cobertura local na versão experimental `0.8.0`. A criação de recursos remotos foi simulada nos testes.
 
 ## Fase 01 · Fundação
 
@@ -67,6 +67,28 @@ As tarefas marcadas abaixo têm código e cobertura local na versão experimenta
 - [x] IA-046 — `POST /messages/:id/reply` com assunto `Re:` e headers de threading.
 - [x] IA-047 — Testes locais de envio/resposta e testes simulados do instalador/pacote.
 
+## Fase 07 · API pública versionada
+
+- [x] IA-048 — Rotas `/v1` para mensagens, envio e resposta, mantendo os caminhos sem versão por compatibilidade.
+- [x] IA-049 — Tokens Bearer `ia_...` com hash SHA-256, prefixo, escopos, expiração, revogação e último uso no D1.
+- [x] IA-050 — Autorização por escopo `mailbox:read`, `mailbox:write` e `send`, além do acesso total do administrador.
+- [x] IA-051 — Criação/listagem/revogação de tokens somente pelo Access do administrador, com segredo exibido uma vez.
+- [x] IA-052 — Documento OpenAPI 3.1 em `GET /v1/openapi.json`.
+- [x] IA-053 — Erros estáveis `{error:{code,message}}` e `X-Request-Id` em toda resposta da API.
+- [x] IA-054 — Migração D1 de tokens e schema de saúde na versão 4.
+- [x] IA-055 — Testes locais de escopos, expiração/revogação, gestão de tokens e OpenAPI.
+
+## Fase 08 · MCP para agentes
+
+- [x] IA-056 — Endpoint Streamable HTTP stateless em `/mcp` (alias `/v1/mcp`) sem sessão nem SSE.
+- [x] IA-057 — `initialize` com negociação de versão, `ping`, notificações com 202 e erros JSON-RPC estáveis.
+- [x] IA-058 — `tools/list` filtrado pelos escopos do token ou do Access.
+- [x] IA-059 — Ferramentas de leitura: saúde, listagem/busca, detalhe, bruto (limitado) e anexo em base64 (limitado).
+- [x] IA-060 — Ferramentas de escrita: flags, lixeira/exclusão permanente, envio idempotente e resposta com threading.
+- [x] IA-061 — Validação de `Origin` para conexões sem Bearer e de `MCP-Protocol-Version` quando presente.
+- [x] IA-062 — Erros de ferramenta com `isError:true`, mantendo falhas de protocolo como erros JSON-RPC.
+- [x] IA-063 — Testes locais de initialize/list/call, escopos e ferramenta desconhecida.
+
 ## Validação em uma conta de testes
 
 - [ ] Confirmar os contratos das APIs remotas, os escopos mínimos e a emissão do certificado.
@@ -75,7 +97,8 @@ As tarefas marcadas abaixo têm código e cobertura local na versão experimenta
 - [ ] Enviar uma mensagem de teste ao endereço principal e confirmar D1, KV e fila sem expor o conteúdo.
 - [ ] Ler a mensagem de teste pela API interna, baixar um anexo e responder por um destinatário verificado.
 - [ ] Confirmar em uma conta paga se o envio a destinatários externos cumpre SPF/DKIM/DMARC sem cair em spam.
+- [ ] Criar um token real pelo Access, usá-lo na `/v1` e no MCP a partir de um cliente Streamable HTTP e revogá-lo.
 
 ## Próximas fases
 
-A caixa postal interna e o envio pelo binding do Worker já existem. As próximas etapas incluem uma API pública estável para agentes (credenciais próprias, webhooks/observabilidade conforme o desenho) e o MCP completo. Não há um servidor SMTP próprio: o envio externo por SMTP/REST da Cloudflare, quando for exposto, deve usar credenciais separadas e nunca as credenciais de administração da instalação.
+A API `/v1` e o MCP já existem sobre a caixa postal e o binding de envio. Uma próxima fase pode tratar de endurecimento operacional (ex.: webhooks com assinatura, limites/observabilidade dedicados, rotação assistida de tokens e publicação npm). Não há um servidor SMTP próprio: o envio externo por SMTP/REST da Cloudflare, quando for exposto, deve usar credenciais separadas e nunca as credenciais de administração da instalação.

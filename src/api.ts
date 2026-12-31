@@ -10,6 +10,7 @@ import {
 	stripHtml,
 } from "./mail.js";
 import type { MessageRow, StoredAttachment, StoredMailbox, StoredMessage } from "./mail.js";
+import { openApiDocument } from "./openapi.js";
 
 class ApiError extends Error {
 	constructor(
@@ -26,7 +27,7 @@ const encoder = new TextEncoder();
 function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
 	return Response.json(data, {
 		status,
-		headers: { "Cache-Control": "no-store", ...headers },
+		headers: { "Cache-Control": "no-store", "X-Request-Id": crypto.randomUUID(), ...headers },
 	});
 }
 
@@ -38,11 +39,17 @@ function badRequest(message = "Invalid request."): ApiError {
 	return new ApiError(400, "BAD_REQUEST", message);
 }
 
-type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
+export type JsonValue =
+	| string
+	| number
+	| boolean
+	| null
+	| Array<JsonValue>
+	| { [key: string]: JsonValue };
 
-type JsonObject = { [key: string]: JsonValue };
+export type JsonObject = { [key: string]: JsonValue };
 
-function isJsonValue(value: unknown): value is JsonValue {
+export function isJsonValue(value: unknown): value is JsonValue {
 	if (value === null || typeof value === "string" || typeof value === "boolean") {
 		return true;
 	}
@@ -1095,29 +1102,235 @@ function methodNotAllowed(allow: Array<string>): ApiError {
 	return new ApiError(405, "METHOD_NOT_ALLOWED", `Method not allowed. Use ${allow.join(", ")}.`);
 }
 
-export async function apiRequest(
+export const TOKEN_SCOPES = ["mailbox:read", "mailbox:write", "send"] as const;
+export type TokenScope = (typeof TOKEN_SCOPES)[number];
+
+export type AuthContext =
+	| { via: "access"; email: string }
+	| { via: "token"; id: string; prefix: string; scopes: Set<TokenScope> };
+
+interface TokenRow {
+	id: string;
+	name: string;
+	token_hash: string;
+	prefix: string;
+	scopes: string;
+	created_at: string;
+	expires_at: string | null;
+	revoked_at: string | null;
+	last_used_at: string | null;
+}
+
+function parseTokenScopes(value: string): Set<TokenScope> {
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (!Array.isArray(parsed)) {
+			return new Set();
+		}
+		return new Set(
+			parsed.filter((scope): scope is TokenScope =>
+				TOKEN_SCOPES.some((allowed) => allowed === scope),
+			),
+		);
+	} catch {
+		return new Set();
+	}
+}
+
+async function sha256Hex(value: string): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function generateApiToken(): string {
+	const bytes = new Uint8Array(32);
+	crypto.getRandomValues(bytes);
+	let binary = "";
+	for (const byte of bytes) {
+		binary += String.fromCharCode(byte);
+	}
+	const encoded = btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll(/=+$/g, "");
+	return `ia_${encoded}`;
+}
+
+export async function resolveAuth(
 	request: Request,
 	env: Env,
 	audience?: string,
 	identityEmail?: string,
-): Promise<Response> {
+): Promise<AuthContext> {
+	const url = new URL(request.url);
+	if (url.hostname !== env.INBOX_HOST) {
+		throw new ApiError(403, "FORBIDDEN", "Access denied.");
+	}
+	const authorization = request.headers.get("authorization");
+	if (authorization !== null) {
+		const match = /^Bearer\s+(.+)$/i.exec(authorization.trim());
+		const presented = match?.[1]?.trim() ?? "";
+		if (!/^ia_[A-Za-z0-9_-]{32,}$/.test(presented)) {
+			throw new ApiError(401, "UNAUTHORIZED", "Invalid API token.");
+		}
+		const hash = await sha256Hex(presented);
+		const row = await env.DB.prepare(
+			"SELECT id, name, token_hash, prefix, scopes, created_at, expires_at, revoked_at, last_used_at FROM api_tokens WHERE token_hash = ?",
+		)
+			.bind(hash)
+			.first<TokenRow>();
+		if (!row || row.revoked_at || (row.expires_at && Date.parse(row.expires_at) <= Date.now())) {
+			throw new ApiError(401, "UNAUTHORIZED", "Invalid API token.");
+		}
+		try {
+			await env.DB.prepare("UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?")
+				.bind(row.id)
+				.run();
+		} catch {
+			// Last-used bookkeeping must not break an otherwise valid request.
+		}
+		return { via: "token", id: row.id, prefix: row.prefix, scopes: parseTokenScopes(row.scopes) };
+	}
+	if (
+		!audience ||
+		audience !== env.ACCESS_AUD ||
+		!identityEmail ||
+		identityEmail.toLowerCase() !== env.ADMIN_EMAIL.toLowerCase()
+	) {
+		throw new ApiError(403, "FORBIDDEN", "Access denied.");
+	}
+	return { via: "access", email: identityEmail };
+}
+
+export function authHasScopes(auth: AuthContext, scopes: Array<TokenScope>): boolean {
+	return auth.via === "access" || scopes.every((scope) => auth.scopes.has(scope));
+}
+
+function requireScopes(auth: AuthContext, scopes: Array<TokenScope>): void {
+	if (!authHasScopes(auth, scopes)) {
+		throw new ApiError(403, "FORBIDDEN", "The API token lacks the required scope.");
+	}
+}
+
+function requireAdmin(auth: AuthContext): void {
+	if (auth.via !== "access") {
+		throw new ApiError(403, "FORBIDDEN", "This operation requires the Access administrator.");
+	}
+}
+
+function tokenSummary(row: TokenRow) {
+	return {
+		id: row.id,
+		name: row.name,
+		prefix: row.prefix,
+		scopes: [...parseTokenScopes(row.scopes)],
+		createdAt: row.created_at,
+		expiresAt: row.expires_at,
+		revokedAt: row.revoked_at,
+		lastUsedAt: row.last_used_at,
+	};
+}
+
+async function createToken(request: Request, env: Env, auth: AuthContext): Promise<Response> {
+	requireAdmin(auth);
+	const body = await readJson(request, 16 * 1024);
+	if (!isRecord(body)) {
+		throw badRequest("Request body must be an object.");
+	}
+	const name = typeof body.name === "string" ? cleanHeader(body.name, 80) : "";
+	if (!name) {
+		throw badRequest("name is required.");
+	}
+	if (!Array.isArray(body.scopes) || !body.scopes.length) {
+		throw badRequest("scopes must be a non-empty array.");
+	}
+	const requested = new Set<string>();
+	for (const scope of body.scopes) {
+		if (typeof scope !== "string" || !(TOKEN_SCOPES as ReadonlyArray<string>).includes(scope)) {
+			throw badRequest("scopes contains an unsupported value.");
+		}
+		requested.add(scope);
+	}
+	const scopes = TOKEN_SCOPES.filter((scope) => requested.has(scope));
+	let expiresAt: string | null = null;
+	if (body.expiresInDays !== undefined) {
+		if (
+			typeof body.expiresInDays !== "number" ||
+			!Number.isInteger(body.expiresInDays) ||
+			body.expiresInDays < 1 ||
+			body.expiresInDays > 3650
+		) {
+			throw badRequest("expiresInDays must be an integer between 1 and 3650.");
+		}
+		expiresAt = new Date(Date.now() + body.expiresInDays * 86_400_000).toISOString();
+	}
+	const token = generateApiToken();
+	const id = crypto.randomUUID();
+	await env.DB.prepare(
+		"INSERT INTO api_tokens (id, name, token_hash, prefix, scopes, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+	)
+		.bind(id, name, await sha256Hex(token), token.slice(0, 12), JSON.stringify(scopes), expiresAt)
+		.run();
+	return json({ id, name, prefix: token.slice(0, 12), scopes, expiresAt, token }, 201);
+}
+
+async function listTokens(env: Env, auth: AuthContext): Promise<Response> {
+	requireAdmin(auth);
+	const rows = await env.DB.prepare(
+		"SELECT id, name, token_hash, prefix, scopes, created_at, expires_at, revoked_at, last_used_at FROM api_tokens ORDER BY created_at DESC, id DESC",
+	).all<TokenRow>();
+	return json({ tokens: rows.results.map(tokenSummary) });
+}
+
+async function revokeToken(env: Env, auth: AuthContext, id: string): Promise<Response> {
+	requireAdmin(auth);
+	if (!/^[a-f0-9-]{36}$/i.test(id)) {
+		throw new ApiError(404, "NOT_FOUND", "Token not found.");
+	}
+	const result = await env.DB.prepare(
+		"UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE id = ?",
+	)
+		.bind(id)
+		.run();
+	if (!result.meta.changes) {
+		throw new ApiError(404, "NOT_FOUND", "Token not found.");
+	}
+	return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+}
+
+export async function handleApi(request: Request, env: Env, auth: AuthContext): Promise<Response> {
 	try {
 		const url = new URL(request.url);
-		if (
-			url.hostname !== env.INBOX_HOST ||
-			!audience ||
-			audience !== env.ACCESS_AUD ||
-			!identityEmail ||
-			identityEmail.toLowerCase() !== env.ADMIN_EMAIL.toLowerCase()
-		) {
-			return json({ error: { code: "FORBIDDEN", message: "Access denied." } }, 403);
+		const rawSegments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+		const segments = rawSegments[0] === "v1" ? rawSegments.slice(1) : rawSegments;
+		const routePath = `/${segments.join("/")}`;
+		if (routePath === "/openapi.json") {
+			if (request.method !== "GET") {
+				return failure(methodNotAllowed(["GET"]));
+			}
+			requireScopes(auth, ["mailbox:read"]);
+			return json(openApiDocument);
 		}
-
-		const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
-		if (url.pathname === "/send") {
+		if (segments[0] === "tokens") {
+			if (segments.length === 1) {
+				if (request.method === "GET") {
+					return await listTokens(env, auth);
+				}
+				if (request.method === "POST") {
+					return await createToken(request, env, auth);
+				}
+				return failure(methodNotAllowed(["GET", "POST"]));
+			}
+			if (segments.length === 2) {
+				if (request.method !== "DELETE") {
+					return failure(methodNotAllowed(["DELETE"]));
+				}
+				return await revokeToken(env, auth, segments[1] ?? "");
+			}
+			return json({ error: { code: "NOT_FOUND", message: "Not found." } }, 404);
+		}
+		if (routePath === "/send") {
 			if (request.method !== "POST") {
 				return failure(methodNotAllowed(["POST"]));
 			}
+			requireScopes(auth, ["send"]);
 			return await sendMessage(request, env);
 		}
 		if (segments[0] !== "messages") {
@@ -1127,17 +1340,21 @@ export async function apiRequest(
 			if (request.method !== "GET") {
 				return failure(methodNotAllowed(["GET"]));
 			}
+			requireScopes(auth, ["mailbox:read"]);
 			return await listMessages(request, env);
 		}
 		const id = segments[1] ?? "";
 		if (segments.length === 2) {
 			if (request.method === "GET") {
+				requireScopes(auth, ["mailbox:read"]);
 				return await getMessage(env, id);
 			}
 			if (request.method === "PATCH") {
+				requireScopes(auth, ["mailbox:write"]);
 				return await patchMessage(request, env, id);
 			}
 			if (request.method === "DELETE") {
+				requireScopes(auth, ["mailbox:write"]);
 				return await deleteMessage(request, env, id);
 			}
 			return failure(methodNotAllowed(["GET", "PATCH", "DELETE"]));
@@ -1146,21 +1363,42 @@ export async function apiRequest(
 			if (request.method !== "GET") {
 				return failure(methodNotAllowed(["GET"]));
 			}
+			requireScopes(auth, ["mailbox:read"]);
 			return await rawMessage(env, id);
 		}
 		if (segments.length === 3 && segments[2] === "reply") {
 			if (request.method !== "POST") {
 				return failure(methodNotAllowed(["POST"]));
 			}
+			requireScopes(auth, ["send", "mailbox:read"]);
 			return await replyMessage(request, env, id);
 		}
 		if (segments.length === 4 && segments[2] === "attachments") {
 			if (request.method !== "GET") {
 				return failure(methodNotAllowed(["GET"]));
 			}
+			requireScopes(auth, ["mailbox:read"]);
 			return await attachmentDownload(env, id, segments[3] ?? "");
 		}
 		return json({ error: { code: "NOT_FOUND", message: "Not found." } }, 404);
+	} catch (error) {
+		if (error instanceof ApiError) {
+			return failure(error);
+		}
+		console.error({ event: "api_failed" });
+		return json({ error: { code: "INTERNAL_ERROR", message: "Internal error." } }, 500);
+	}
+}
+
+export async function apiRequest(
+	request: Request,
+	env: Env,
+	audience?: string,
+	identityEmail?: string,
+): Promise<Response> {
+	try {
+		const auth = await resolveAuth(request, env, audience, identityEmail);
+		return await handleApi(request, env, auth);
 	} catch (error) {
 		if (error instanceof ApiError) {
 			return failure(error);

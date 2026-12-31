@@ -1,5 +1,6 @@
 import { apiRequest } from "./api.js";
 import { getMessageRow, parseAndStore, receiveEmail } from "./mail.js";
+import { handleMcp } from "./mcp.js";
 
 export { receiveEmail } from "./mail.js";
 
@@ -41,7 +42,9 @@ export default {
 		if (
 			url.pathname === "/send" ||
 			url.pathname === "/messages" ||
-			url.pathname.startsWith("/messages/")
+			url.pathname.startsWith("/messages/") ||
+			url.pathname === "/openapi.json" ||
+			url.pathname.startsWith("/v1/")
 		) {
 			let identityEmail: string | undefined;
 			try {
@@ -49,7 +52,19 @@ export default {
 			} catch {
 				identityEmail = undefined;
 			}
+			if (url.pathname === "/mcp" || url.pathname === "/v1/mcp") {
+				return handleMcp(request, env, ctx.access?.aud, identityEmail);
+			}
 			return apiRequest(request, env, ctx.access?.aud, identityEmail);
+		}
+		if (url.pathname === "/mcp") {
+			let identityEmail: string | undefined;
+			try {
+				identityEmail = (await ctx.access?.getIdentity())?.email;
+			} catch {
+				identityEmail = undefined;
+			}
+			return handleMcp(request, env, ctx.access?.aud, identityEmail);
 		}
 		return new Response(null, { status: 404 });
 	},

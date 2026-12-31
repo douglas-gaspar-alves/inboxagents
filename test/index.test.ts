@@ -4,7 +4,9 @@ import { beforeEach, expect, it } from "vite-plus/test";
 import foundation from "../migrations/0001_foundation.sql?raw";
 import routing from "../migrations/0002_email_routing.sql?raw";
 import mailbox from "../migrations/0003_mailbox_sending.sql?raw";
+import tokens from "../migrations/0004_api_tokens.sql?raw";
 import { apiRequest } from "../src/api";
+import { handleMcp } from "../src/mcp";
 import worker, { health, receiveEmail } from "../src/index";
 
 const url = "https://inbox.localhost/health";
@@ -18,11 +20,11 @@ function migrationSql(sql: string): string {
 
 beforeEach(async () => {
 	await env.DB.exec(
-		"DROP TABLE IF EXISTS mail_receipts; DROP TABLE IF EXISTS inboxagents_schema; DROP TABLE IF EXISTS event_receipts;",
+		"DROP TABLE IF EXISTS api_tokens; DROP TABLE IF EXISTS mail_receipts; DROP TABLE IF EXISTS inboxagents_schema; DROP TABLE IF EXISTS event_receipts;",
 	);
 	// Execute the same complete SQL statements as the CLI migrations.
 	await env.DB.exec(
-		`${migrationSql(foundation)} ${migrationSql(routing)} ${migrationSql(mailbox)}`,
+		`${migrationSql(foundation)} ${migrationSql(routing)} ${migrationSql(mailbox)} ${migrationSql(tokens)}`,
 	);
 });
 
@@ -83,7 +85,7 @@ it("requires the selected audience and hostname", async () => {
 it("checks the schema and the local KV binding behind Access", async () => {
 	await env.MAIL.put("infra:probe", "test");
 	const response = await health(new Request(url), env, env.ACCESS_AUD);
-	expect(await response.json()).toEqual({ status: "ok", schema: 3 });
+	expect(await response.json()).toEqual({ status: "ok", schema: 4 });
 	expect(response.headers.get("cache-control")).toBe("no-store");
 	expect((await health(new Request(url, { method: "POST" }), env, env.ACCESS_AUD)).status).toBe(
 		405,
@@ -446,5 +448,217 @@ it("replies to a received message with threading headers", async () => {
 			{ key: "in-reply-to", value: "<invoice@example.net>" },
 			{ key: "references", value: "<invoice@example.net>" },
 		]),
+	});
+});
+
+function responseString(value: unknown, key: string): string {
+	if (typeof value !== "object" || value === null) {
+		throw new Error("response is not an object");
+	}
+	for (const [entryKey, entryValue] of Object.entries(value)) {
+		if (entryKey === key && typeof entryValue === "string") {
+			return entryValue;
+		}
+	}
+	throw new Error(`missing string field ${key}`);
+}
+
+async function seedToken(
+	token: string,
+	scopes: Array<string>,
+	options: { expiresAt?: string | null; revoked?: boolean } = {},
+): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+	const hash = [...new Uint8Array(digest)]
+		.map((byte) => byte.toString(16).padStart(2, "0"))
+		.join("");
+	const id = crypto.randomUUID();
+	await env.DB.prepare(
+		"INSERT INTO api_tokens (id, name, token_hash, prefix, scopes, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+	)
+		.bind(
+			id,
+			"test-token",
+			hash,
+			token.slice(0, 12),
+			JSON.stringify(scopes),
+			options.expiresAt ?? null,
+			options.revoked ? new Date().toISOString() : null,
+		)
+		.run();
+	return id;
+}
+
+function bearerApi(path: string, token: string, init: RequestInit = {}): Promise<Response> {
+	const headers = new Headers(init.headers);
+	headers.set("authorization", `Bearer ${token}`);
+	return apiRequest(new Request(`https://inbox.localhost${path}`, { ...init, headers }), env);
+}
+
+it("creates, scopes, lists and revokes API tokens", async () => {
+	const created = await api("/v1/tokens", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ name: "CI reader", scopes: ["mailbox:read"] }),
+	});
+	expect(created.status).toBe(201);
+	const createdBody: unknown = await created.json();
+	expect(createdBody).toMatchObject({
+		name: "CI reader",
+		scopes: ["mailbox:read"],
+		token: expect.stringMatching(/^ia_/),
+	});
+	const token = responseString(createdBody, "token");
+	const id = responseString(createdBody, "id");
+
+	const listed = await (await api("/v1/tokens")).text();
+	expect(listed).toContain("CI reader");
+	expect(listed).not.toContain(token);
+
+	const read = await bearerApi("/v1/messages?limit=1", token);
+	expect(read.status).toBe(200);
+
+	const denied = await bearerApi("/v1/send", token, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ to: "alice@example.net", subject: "Nope", text: "Hello" }),
+	});
+	expect(denied.status).toBe(403);
+
+	const revoked = await api(`/v1/tokens/${id}`, { method: "DELETE" });
+	expect(revoked.status).toBe(204);
+	expect((await bearerApi("/v1/messages?limit=1", token)).status).toBe(401);
+});
+
+it("rejects expired and revoked bearer tokens", async () => {
+	const expired = "ia_expired_expired_expired_expired_123456";
+	await seedToken(expired, ["mailbox:read"], { expiresAt: "2000-01-01T00:00:00.000Z" });
+	expect((await bearerApi("/v1/messages", expired)).status).toBe(401);
+
+	const revoked = "ia_revoked_revoked_revoked_revoked_123456";
+	await seedToken(revoked, ["mailbox:read"], { revoked: true });
+	expect((await bearerApi("/v1/messages", revoked)).status).toBe(401);
+});
+
+it("serves the OpenAPI document", async () => {
+	const document = await (await api("/v1/openapi.json")).json();
+	expect(document).toMatchObject({
+		openapi: "3.1.0",
+		info: { title: "InboxAgents API" },
+		paths: {
+			"/v1/messages": expect.any(Object),
+			"/v1/send": expect.any(Object),
+			"/v1/tokens": expect.any(Object),
+			"/mcp": expect.any(Object),
+		},
+	});
+});
+
+function mcp(body: unknown, token?: string): Promise<Response> {
+	const headers = new Headers({ "content-type": "application/json" });
+	if (token) {
+		headers.set("authorization", `Bearer ${token}`);
+	}
+	return handleMcp(
+		new Request("https://inbox.localhost/mcp", {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+		}),
+		env,
+		token ? undefined : env.ACCESS_AUD,
+		token ? undefined : env.ADMIN_EMAIL,
+	);
+}
+
+it("handles MCP initialize, notifications, tools/list and tools/call", async () => {
+	const initialized = await mcp({
+		jsonrpc: "2.0",
+		id: 1,
+		method: "initialize",
+		params: {
+			protocolVersion: "2025-06-18",
+			capabilities: {},
+			clientInfo: { name: "test", version: "1" },
+		},
+	});
+	expect(await initialized.json()).toMatchObject({
+		result: {
+			protocolVersion: "2025-06-18",
+			serverInfo: { name: "inboxagents" },
+			capabilities: { tools: { listChanged: false } },
+		},
+	});
+
+	const notification = await mcp({ jsonrpc: "2.0", method: "notifications/initialized" });
+	expect(notification.status).toBe(202);
+
+	const tools = await (
+		await mcp({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
+	).text();
+	expect(tools).toContain("list_messages");
+	expect(tools).toContain("send_email");
+
+	const id = await receiveAndParse(invoiceRaw, "<invoice@example.net>");
+	const listed = await mcp({
+		jsonrpc: "2.0",
+		id: 3,
+		method: "tools/call",
+		params: { name: "list_messages", arguments: { q: "invoice" } },
+	});
+	const listedText = await listed.text();
+	expect(listedText).toContain(`"id":"${id}"`);
+	expect(listedText).toContain('"total":1');
+
+	const sent = await mcp({
+		jsonrpc: "2.0",
+		id: 4,
+		method: "tools/call",
+		params: {
+			name: "send_email",
+			arguments: {
+				to: "alice@example.net",
+				subject: "From MCP",
+				text: "Hello from MCP",
+				idempotencyKey: "mcp-send-1",
+			},
+		},
+	});
+	const sentText = await sent.text();
+	expect(sentText).toContain('"direction":"out"');
+	expect(sentText).not.toContain('"isError":true');
+
+	const unknown = await mcp({
+		jsonrpc: "2.0",
+		id: 5,
+		method: "tools/call",
+		params: { name: "nope", arguments: {} },
+	});
+	expect(await unknown.json()).toMatchObject({ error: { code: -32_602 } });
+});
+
+it("filters MCP tools and calls by bearer token scopes", async () => {
+	const token = "ia_reader_reader_reader_reader_1234567890";
+	await seedToken(token, ["mailbox:read"]);
+	const toolsText = await (
+		await mcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, token)
+	).text();
+	expect(toolsText).toContain("list_messages");
+	expect(toolsText).not.toContain("send_email");
+
+	const call = await mcp(
+		{
+			jsonrpc: "2.0",
+			id: 2,
+			method: "tools/call",
+			params: {
+				name: "send_email",
+				arguments: { to: "alice@example.net", subject: "Nope", text: "Hello" },
+			},
+		},
+		token,
+	);
+	expect(await call.json()).toMatchObject({
+		result: { isError: true, structuredContent: { error: { code: "FORBIDDEN" } } },
 	});
 });
